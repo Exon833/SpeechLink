@@ -1,0 +1,146 @@
+# SpeechLink - builds the portable AppImage. SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Built inside Ubuntu 22.04 so the AppImage runs on glibc 2.35 and newer: a binary only
+# needs the glibc versions it was linked against, and glibc is always taken from the host.
+name: AppImage
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  oldest_supported_glibc: '2.35'
+  libsodium_version: '1.0.22'
+  # Checked against the release's minisign signature (key RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3).
+  libsodium_sha256: adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349
+  # PortAudio 19.7.0; same digest as Homebrew's formula.
+  portaudio_sha256: 47efbf42c77c19a05d22e627d42873e991ec0c1357219c0d74ce6a2948cb2def
+  # Digests as published by GitHub for these release assets.
+  appimagetool_sha256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+  appimage_runtime_sha256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    env:
+      CC: gcc-13
+      CXX: g++-13
+      APPIMAGE_EXTRACT_AND_RUN: '1'  # containers have no FUSE
+    steps:
+      - name: Install compiler and libraries
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git software-properties-common gpg-agent
+          # std::format needs GCC 13; Ubuntu 22.04 ships GCC 11.
+          add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            gcc-13 g++-13 make cmake pkg-config file libopus-dev libx11-dev libasound2-dev
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Download and verify sources and tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/downloads" && cd "$RUNNER_TEMP/downloads"
+          curl -fsSLo libsodium.tar.gz "https://download.libsodium.org/libsodium/releases/libsodium-$libsodium_version.tar.gz"
+          curl -fsSLo portaudio.tgz https://files.portaudio.com/archives/pa_stable_v190700_20210406.tgz
+          curl -fsSLo appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          curl -fsSLo runtime-x86_64 https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          sha256sum -c - <<EOF
+          $libsodium_sha256  libsodium.tar.gz
+          $portaudio_sha256  portaudio.tgz
+          $appimagetool_sha256  appimagetool
+          $appimage_runtime_sha256  runtime-x86_64
+          EOF
+          install -m 755 appimagetool /usr/local/bin/appimagetool
+
+      - name: Build libsodium
+        run: |
+          # Distributions ship libsodium older than 1.0.22, which lacks the X-Wing KEM.
+          cd "$RUNNER_TEMP/downloads" && tar xzf libsodium.tar.gz && cd "libsodium-$libsodium_version"
+          ./configure --prefix=/usr/local --disable-static
+          make -j"$(nproc)" && make install && ldconfig
+
+      - name: Build PortAudio without JACK
+        run: |
+          # The distribution's PortAudio needs libjack.so.0, which many systems lack.
+          # SpeechLink only uses ALSA devices (including PipeWire's and PulseAudio's ALSA plugins).
+          cd "$RUNNER_TEMP/downloads" && tar xzf portaudio.tgz && cd portaudio
+          ./configure --prefix=/usr/local --disable-static --without-jack --without-oss
+          make -j"$(nproc)" && make install && ldconfig
+
+      - name: Build, test and package
+        run: Packaging/build-appimage.sh "$RUNNER_TEMP/downloads/runtime-x86_64"
+
+      - name: Check glibc and library requirements
+        run: |
+          newest_glibc=$(objdump -T build-appimage/AppDir/usr/bin/speechlink build-appimage/AppDir/usr/lib/* \
+                         | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n 1)
+          echo "Newest glibc symbol version needed: $newest_glibc"
+          [ "$(printf '%s\n' "$newest_glibc" "$oldest_supported_glibc" | sort -V | tail -n 1)" = "$oldest_supported_glibc" ] \
+            || { echo "::error::Needs glibc $newest_glibc, newer than $oldest_supported_glibc"; exit 1; }
+          ! objdump -p build-appimage/AppDir/usr/bin/speechlink build-appimage/AppDir/usr/lib/* | grep -E 'NEEDED +lib(jack|stdc\+\+)' \
+            || { echo "::error::Unexpected dependency on libjack or libstdc++"; exit 1; }
+          sha256sum SpeechLink-x86_64.AppImage > SHA256SUMS && cat SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: SpeechLink-AppImage
+          path: |
+            SpeechLink-x86_64.AppImage
+            SHA256SUMS
+          if-no-files-found: error
+
+  # Starts the AppImage on the oldest supported and on current distributions. Without a display
+  # it must get as far as opening the window, which proves every library loaded.
+  smoke-test:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:22.04', 'debian:bookworm', 'fedora:latest', 'archlinux:latest']
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install X11 and ALSA client libraries
+        run: |
+          if command -v apt-get > /dev/null; then apt-get update && apt-get install -y --no-install-recommends libx11-6 libasound2
+          elif command -v dnf > /dev/null; then dnf install -y libX11 alsa-lib
+          else pacman -Syu --noconfirm libx11 alsa-lib; fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: SpeechLink-AppImage
+      - name: Start SpeechLink
+        run: |
+          sha256sum -c SHA256SUMS
+          chmod +x SpeechLink-x86_64.AppImage
+          output=$(env -u DISPLAY ./SpeechLink-x86_64.AppImage --appimage-extract-and-run 2>&1 || true)
+          echo "$output"
+          echo "$output" | grep -q 'Cannot open the X display'
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, smoke-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: SpeechLink-AppImage
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Creates the release if it does not exist yet; never replaces files already attached.
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --verify-tag --title "SpeechLink $GITHUB_REF_NAME" --notes "Portable AppImage (glibc $oldest_supported_glibc or newer)."
+          gh release upload "$GITHUB_REF_NAME" SpeechLink-x86_64.AppImage SHA256SUMS

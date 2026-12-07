@@ -30,6 +30,14 @@ What the password cannot protect against, by design:
 - **Joining can be paused by an attacker with many addresses** who uses up the 100 failed joins per hour.
   The host's window then says so; restarting hosting (ideally with a new password) resets it.
 
+## Download
+
+`SpeechLink-x86_64.AppImage` on the [Releases](https://github.com/Exon833/SpeechLink/releases) page runs on
+64-bit Linux with **glibc 2.35 or newer** (Ubuntu 22.04, Debian 12, Fedora 36 and later) and needs only
+libX11 and ALSA (`libasound`) from the system. Check it against `SHA256SUMS`, then `chmod +x` and run it.
+Releases from v1.0.1 on are built by [GitHub Actions](.github/workflows/appimage.yml) on Ubuntu 22.04;
+the v1.0.0 AppImage was built on Arch Linux and needs glibc 2.43.
+
 ## Build
 
 Needs a C++20 compiler, CMake 3.20+, and development files for libsodium (1.0.22 or newer),
@@ -80,6 +88,7 @@ On a home network it works as is. If a firewall is active, allow the UDP port on
 | `Main/` | Program entry and screen layout |
 | `Tests/` | Self-test and fuzzing harness |
 | `Packaging/` | Desktop entry, placeholder icon and AppImage build script |
+| `.github/workflows/` | Portable AppImage build (Ubuntu 22.04 container), start-up test on several distributions |
 
 ## Known limitations
 

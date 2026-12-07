@@ -39,7 +39,13 @@ CPace implemented from draft-irtf-cfrg-cpace-21 and checked against its Appendix
 - [x] Published: https://github.com/Exon833/SpeechLink (public, GPL-3.0-or-later), release v1.0.0 with
       SpeechLink-x86_64.AppImage and SHA256SUMS. Commits use the GitHub no-reply address.
 
+- [x] Portable AppImage (glibc 2.35+): `.github/workflows/appimage.yml` builds in an ubuntu:22.04 container
+      with GCC 13 (toolchain PPA; std::format needs 13), libsodium 1.0.22 (tarball SHA-256 pinned after checking
+      its minisign signature) and PortAudio 19.7.0 built without JACK (the distribution's needs libjack.so.0).
+      libstdc++/libgcc are linked statically instead of bundled, so host ALSA plugins keep the host's newer
+      libstdc++. CI fails if any GLIBC symbol is newer than 2.35, then starts the AppImage on Ubuntu 22.04,
+      Debian 12, Fedora and Arch. Runs on PRs, manual dispatch and `v*` tags (tags attach it to the release).
+      Research: AppImage best practices (build on the oldest target), AppImage FUSE docs (extract-and-run in containers).
+
 **Next**
-- [ ] Portable AppImage: built on Arch it needs glibc 2.43+. Build it on an older distribution in GitHub
-      Actions (libsodium 1.0.22 from source there, as distributions ship older versions)
 - [ ] Interactive GUI click-through by a human (see above)
