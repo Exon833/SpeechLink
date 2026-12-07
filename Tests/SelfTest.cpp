@@ -1,5 +1,6 @@
 // SpeechLink - self-test. SPDX-License-Identifier: GPL-3.0-or-later
 // Run: ./speechlink_selftest   (exit code 0 = every check passed)
+#include "Audio/MicrophoneSources.hpp"
 #include "Audio/VoiceCodec.hpp"
 #include "Crypto/PasswordHandshake.hpp"
 #include "Crypto/SecureChannel.hpp"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <optional>
 #include <cmath>
 #include <thread>
 #include <cstdio>
@@ -251,8 +253,8 @@ SecureBuffer passwordBuffer(std::string_view text) {
 }
 
 template <typename Condition>
-bool waitUntil(Condition condition) {
-    for (int attempt = 0; attempt < 200; ++attempt) {
+bool waitUntil(Condition condition, int timeLimitMilliseconds = 2000) {
+    for (int attempt = 0; attempt < timeLimitMilliseconds / 10; ++attempt) {
         if (condition()) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
@@ -320,10 +322,76 @@ void testGroupCallOverLoopback() {
         check(waitUntil([&] {
                   std::lock_guard lock(host->peersMutex);
                   return std::any_of(host->peers.begin(), host->peers.end(), [&](const auto& peer) {
-                      return !peer->receivedFrames.empty() && peer->receivedFrames.front() == frame;
+                      return !peer->defaultStream.receivedFrames.empty() && peer->defaultStream.receivedFrames.front() == frame;
                   });
               }),
               "Host receives and decrypts participant audio");
+        {
+            // A joiner that ignores the rules asks for the host's microphone although the host never allowed it.
+            std::vector<std::pair<ChannelPacket, PeerAddress>> crafted;
+            {
+                std::lock_guard lock(joinerA->peersMutex);
+                joinerA->peers.front()->controlQueue.push_front(encodeControlMessage(ChooseMicrophoneMessage{hostParticipantId, 0, 0}));
+                for (int frameNumber = 0; frameNumber < 5; ++frameNumber) joinerA->appendDueControlPacketsLocked(crafted);
+                ChannelPacket sneaky{};
+                if (joinerA->sealOtherMicrophoneAudioLocked(*joinerA->peers.front(), 0, frame, sneaky)) {
+                    crafted.emplace_back(sneaky, joinerA->peers.front()->address);
+                }
+            }
+            for (const auto& [packet, address] : crafted) joinerA->sendPacket(packet, address);
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            check(host->microphonesWantedFromMe() == 0, "Host ignores a microphone choice it never allowed");
+
+            // Participant A allows choosing one microphone; B then picks it, first with a stale join generation.
+            joinerA->setLocalProfile("Ana", true, 1, {"Mic X"});
+            auto flushControl = [&](CallSession& joiner) {
+                std::vector<std::pair<ChannelPacket, PeerAddress>> packets;
+                {
+                    std::lock_guard controlLock(joiner.peersMutex);
+                    for (int frameNumber = 0; frameNumber < 10; ++frameNumber) joiner.appendDueControlPacketsLocked(packets);
+                }
+                for (const auto& [packet, address] : packets) joiner.sendPacket(packet, address);
+            };
+            flushControl(*joinerA);
+            std::uint8_t idOfA = 0, generationOfA = 0;
+            const bool aAllows = waitUntil([&] {
+                std::lock_guard hostLock(host->peersMutex);
+                for (const auto& peer : host->peers) {
+                    if (peer->profile.name != "Ana") continue;
+                    idOfA = peer->participantId;
+                    generationOfA = peer->joinGeneration;
+                    return peer->profile.allowsMicrophoneChoice;
+                }
+                return false;
+            });
+            check(aAllows, "Host learns a participant's name and consent");
+            auto wantedFromA = [&] {
+                std::lock_guard hostLock(host->peersMutex);
+                for (const auto& peer : host->peers) {
+                    if (peer->participantId == idOfA) return host->microphonesWantedFromPeerLocked(*peer);
+                }
+                return std::uint8_t{0};
+            };
+            auto sendChoiceFromB = [&](std::uint8_t generation) {
+                {
+                    std::lock_guard joinerLock(joinerB->peersMutex);
+                    joinerB->peers.front()->urgentControlMessages.push_back(
+                        encodeControlMessage(ChooseMicrophoneMessage{idOfA, generation, 1, 0}));
+                }
+                flushControl(*joinerB);
+            };
+            sendChoiceFromB(static_cast<std::uint8_t>(generationOfA + 1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            check(wantedFromA() == 0, "A choice naming an earlier occupant of a reused id (wrong join generation) is ignored");
+            sendChoiceFromB(generationOfA);
+            check(waitUntil([&] { return wantedFromA() == 1; }), "The same choice with the right join generation is accepted");
+            joinerA->setLocalProfile("Ana", false, 1, {});
+            flushControl(*joinerA);
+            check(waitUntil([&] { return wantedFromA() == 0; }), "Revoking consent drops the choice on the host");
+            std::lock_guard lock(host->peersMutex);
+            check(std::none_of(host->peers.begin(), host->peers.end(), [](const auto& peer) { return peer->otherMicrophoneStreams[0] != nullptr; }),
+                  "Host drops audio from a microphone nobody was allowed to choose");
+        }
         {
             std::lock_guard lock(host->peersMutex);
             for (auto& peer : host->peers) host->sendVoiceMessage(*peer, VoiceMessageKind::Audio, frame);
@@ -331,7 +399,8 @@ void testGroupCallOverLoopback() {
         joinerB->processIncomingPackets(500);
         {
             std::lock_guard lock(joinerB->peersMutex);
-            check(!joinerB->peers.front()->receivedFrames.empty() && joinerB->peers.front()->receivedFrames.front() == frame,
+            check(!joinerB->peers.front()->defaultStream.receivedFrames.empty() &&
+                      joinerB->peers.front()->defaultStream.receivedFrames.front() == frame,
                   "Participant receives and decrypts host audio");
         }
 
@@ -357,9 +426,9 @@ void testCallWorkersEndToEnd() {
     CallWorker host, joiner;
     host.setMuted(true);
     joiner.setMuted(true);
-    host.startHosting(port, passwordBuffer(password));
+    host.startHosting(port, passwordBuffer(password), "Host Person");
     check(waitUntil([&] { return host.snapshot().phase == CallPhase::InCall; }), "Worker: host reaches the call state");
-    joiner.startJoining("localhost", port, passwordBuffer(password));
+    joiner.startJoining("localhost", port, passwordBuffer(password), "Joiner");
     const bool joined = waitUntil([&] { return joiner.snapshot().phase == CallPhase::InCall; });
     check(joined, "Worker: joiner connects (" + joiner.snapshot().message + ")");
     check(waitUntil([&] { return host.snapshot().participants.size() == 1; }), "Worker: host lists the joiner");
@@ -379,6 +448,142 @@ void testCallWorkersEndToEnd() {
     check(host.waitUntilStopped(std::chrono::seconds(3)), "Worker: host stops within 3 seconds");
 }
 
+void testCallMessages() {
+    const ControlMessage samples[] = {
+        ProfileMessage{"Zoë 🎙", true, 7, 3},
+        OwnDeviceMessage{7, 2, "Webcam C110 Mono"},
+        RosterEntryMessage{5, 2, ProfileMessage{"Alice", false, 1, 0}},
+        RosterDeviceMessage{5, OwnDeviceMessage{1, 7, "USB interface"}},
+        RosterEndMessage{{0, 3, 5}},
+        ChooseMicrophoneMessage{3, 4, 9, defaultMicrophoneChoice},
+        MicrophoneDemandMessage{4, 0b101},
+    };
+    bool allRoundTrip = true;
+    for (const ControlMessage& sample : samples) {
+        const auto decoded = decodeControlMessage(encodeControlMessage(sample));
+        allRoundTrip = allRoundTrip && decoded && encodeControlMessage(*decoded) == encodeControlMessage(sample);
+    }
+    check(allRoundTrip, "Every control message survives encoding and decoding");
+
+    const auto rejected = [](ChannelPlaintext plaintext) { return !decodeControlMessage(plaintext).has_value(); };
+    auto profile = encodeControlMessage(ProfileMessage{"Bob", true, 1, 2});
+    auto tooLongName = profile;
+    tooLongName[4] = static_cast<unsigned char>(maximumNameBytes + 1);
+    auto badUtf8 = profile;
+    badUtf8[5] = 0xC0;  // overlong lead byte
+    auto controlCharacter = profile;
+    controlCharacter[5] = 0x07;
+    auto tooManyDevices = profile;
+    tooManyDevices[3] = static_cast<unsigned char>(maximumSharedMicrophones + 1);
+    auto badChoice = encodeControlMessage(ChooseMicrophoneMessage{1, 1, 1, 3});
+    badChoice[4] = static_cast<unsigned char>(maximumSharedMicrophones);
+    auto badParticipant = encodeControlMessage(RosterEntryMessage{1, 1, ProfileMessage{"x", false, 0, 0}});
+    badParticipant[1] = static_cast<unsigned char>(maximumRosterParticipants);
+    auto badRosterEnd = encodeControlMessage(RosterEndMessage{{1}});
+    badRosterEnd[1] = static_cast<unsigned char>(maximumRosterParticipants + 1);
+    ChannelPlaintext unknownKind{};
+    unknownKind[0] = 0x7E;
+    check(rejected(tooLongName) && rejected(badUtf8) && rejected(controlCharacter) && rejected(tooManyDevices) &&
+              rejected(badChoice) && rejected(badParticipant) && rejected(badRosterEnd) && rejected(unknownKind),
+          "Malformed control messages are rejected");
+    check(!isDisplayableText("evil\xE2\x80\xAEtxt.exe") && !isDisplayableText("\xED\xA0\x80") && isDisplayableText("Gr\xC3\xBC\xC3\x9F" "e"),
+          "Names with direction overrides, surrogates or bad UTF-8 are refused; normal names pass");
+    check(!isDisplayableText("A\xE2\x80\x8Bna") && !isDisplayableText("\xEF\xBB\xBF" "Bo") && !isDisplayableText("x\xF3\xA0\x80\x81"),
+          "Names with zero-width, byte-order-mark or tag characters are refused");
+    check(isReservedName("Host") && isReservedName(" host ") && isReservedName("Participant 3") && !isReservedName("Hostess Ana") &&
+              !isReservedName("Ana"),
+          "Names imitating \"Host\" or \"Participant N\" are refused, similar real names are not");
+    const std::string cut = truncateUtf8("ääääääääääääääääääääääääää", maximumNameBytes - 1);
+    check(cut.size() <= maximumNameBytes - 1 && isDisplayableText(cut), "Long names are cut without splitting a character");
+    const auto longName = decodeControlMessage(encodeControlMessage(ProfileMessage{std::string(80, 'n'), false, 0, 0}));
+    check(longName && std::get<ProfileMessage>(*longName).name.size() == maximumNameBytes, "Over-long names are cut to 32 bytes");
+}
+
+void testMicrophoneListing() {
+    const auto sources = listMicrophoneSources(maximumSharedMicrophones);
+    if (sources.empty()) {
+        std::printf("[SKIP] No PulseAudio/PipeWire server: microphone listing not checked\n");
+        return;
+    }
+    const bool noMonitors = std::none_of(sources.begin(), sources.end(), [](const MicrophoneSource& source) {
+        return source.internalName.ends_with(".monitor") || source.description.starts_with("Monitor of");
+    });
+    check(noMonitors && sources.size() <= maximumSharedMicrophones,
+          std::format("Microphone list has {} real microphone(s) and no speaker monitors", sources.size()));
+    NamedMicrophoneCapture capture(sources.front().internalName);  // local only, nothing is sent or kept
+    VoiceFrame frame{};
+    check(waitUntil([&] { return capture.takeFrame(frame); }), "Recording from a named microphone delivers 20 ms frames");
+}
+
+std::optional<ParticipantInfo> findParticipant(CallWorker& worker, const std::string& name) {
+    for (const ParticipantInfo& participant : worker.snapshot().participants) {
+        if (participant.name == name) return participant;
+    }
+    return std::nullopt;
+}
+
+// Names and microphone choices, end to end, with made-up microphone lists (recording them fails
+// harmlessly; this checks who may choose what, not the sound).
+void testMicrophoneChoiceEndToEnd() {
+    const std::string password = "microphone choice test";
+    const auto port = static_cast<std::uint16_t>(40000 + randombytes_uniform(20000));
+    CallWorker host, joiner;
+    host.setMuted(true);
+    joiner.setMuted(true);
+    const std::vector<MicrophoneSource> testMicrophones{{"test.source.a", "Test Mic A"}, {"test.source.b", "Test Mic B"}};
+    host.setMicrophoneSourcesForTest(testMicrophones);
+    joiner.setMicrophoneSourcesForTest(testMicrophones);
+    host.startHosting(port, passwordBuffer(password), "Ana");
+    waitUntil([&] { return host.snapshot().phase == CallPhase::InCall; });
+    joiner.startJoining("127.0.0.1", port, passwordBuffer(password), "Bo");
+    check(waitUntil([&] { return findParticipant(host, "Bo").has_value(); }, 6000), "Sharing: host sees the joiner's name");
+    check(waitUntil([&] { return findParticipant(joiner, "Ana").has_value(); }, 6000), "Sharing: joiner sees the host's name");
+
+    // Without consent, nothing is listed and a choice changes nothing.
+    joiner.chooseMicrophone(hostParticipantId, 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    const auto anaBeforeConsent = findParticipant(joiner, "Ana");
+    check(anaBeforeConsent && anaBeforeConsent->microphones.empty() && host.snapshot().microphonesOthersHear.empty(),
+          "Sharing: without consent no microphones are listed and choosing has no effect");
+
+    host.setAllowMicrophoneChoice(true);
+    check(waitUntil([&] { const auto ana = findParticipant(joiner, "Ana"); return ana && ana->microphones.size() == 2; }, 8000),
+          "Sharing: after consent the joiner sees the host's two microphones");
+    joiner.chooseMicrophone(hostParticipantId, 1);
+    check(waitUntil([&] {
+              const auto heard = host.snapshot().microphonesOthersHear;
+              return heard.size() == 1 && heard[0] == "Test Mic B";
+          }, 4000),
+          "Sharing: the joiner's choice reaches the host, which shows which microphone is listened to");
+    check(waitUntil([&] { const auto ana = findParticipant(joiner, "Ana"); return ana && ana->chosenMicrophone == 1; }),
+          "Sharing: joiner shows its choice");
+
+    host.setAllowMicrophoneChoice(false);
+    check(waitUntil([&] { return host.snapshot().microphonesOthersHear.empty(); }, 1000),
+          "Sharing: revoking consent stops it at once");
+    check(waitUntil([&] {
+              const auto ana = findParticipant(joiner, "Ana");
+              return ana && ana->microphones.empty() && ana->chosenMicrophone == defaultMicrophoneChoice;
+          }, 8000),
+          "Sharing: after revoking, the joiner is back on the default microphone");
+
+    // The other direction: the host chooses one of the joiner's microphones.
+    joiner.setAllowMicrophoneChoice(true);
+    check(waitUntil([&] { const auto bo = findParticipant(host, "Bo"); return bo && bo->microphones.size() == 2; }, 8000),
+          "Sharing: after the joiner's consent the host sees the joiner's microphones");
+    const auto bo = findParticipant(host, "Bo");
+    if (bo) host.chooseMicrophone(bo->participantId, 0);
+    check(waitUntil([&] {
+              const auto heard = joiner.snapshot().microphonesOthersHear;
+              return heard.size() == 1 && heard[0] == "Test Mic A";
+          }, 4000),
+          "Sharing: the host's choice reaches the joiner");
+    joiner.requestHangUp();
+    host.requestHangUp();
+    check(joiner.waitUntilStopped(std::chrono::seconds(3)) && host.waitUntilStopped(std::chrono::seconds(3)),
+          "Sharing: both stop cleanly");
+}
+
 }  // namespace
 
 int main() {
@@ -390,6 +595,9 @@ int main() {
     testVoiceCodecConstantSize();
     testGroupCallOverLoopback();
     testCallWorkersEndToEnd();
+    testCallMessages();
+    testMicrophoneListing();
+    testMicrophoneChoiceEndToEnd();
     std::printf("\n%s: %d failed check(s)\n", failedCheckCount == 0 ? "ALL PASSED" : "FAILURES", failedCheckCount);
     return failedCheckCount == 0 ? 0 : 1;
 }

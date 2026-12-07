@@ -19,7 +19,7 @@ struct AppWindow::XlibState {
     ::Window window = 0;
     Pixmap backBuffer = 0;
     GC graphicsContext = nullptr;
-    XFontStruct* font = nullptr;
+    XFontSet fontSet = nullptr;  // draws UTF-8, so names in any language show correctly
     XIM inputMethod = nullptr;
     XIC inputContext = nullptr;
     Atom deleteWindowMessage = 0;
@@ -116,11 +116,14 @@ void AppWindow::createWindow(int width, int height, const char* title) {
     XSetWMProtocols(display, xlib->window, &xlib->deleteWindowMessage, 1);
     XSelectInput(display, xlib->window, ExposureMask | KeyPressMask | ButtonPressMask | PointerMotionMask | FocusChangeMask);
 
-    xlib->font = XLoadQueryFont(display, "-misc-fixed-medium-r-normal--14-*-*-*-*-*-iso10646-1");
-    if (xlib->font == nullptr) xlib->font = XLoadQueryFont(display, "fixed");
-    if (xlib->font == nullptr) throw std::runtime_error("No usable X core font found");
+    char** missingCharsets = nullptr;
+    int missingCharsetCount = 0;
+    char* defaultText = nullptr;
+    xlib->fontSet = XCreateFontSet(display, "-misc-fixed-medium-r-normal--14-*-*-*-*-*-*-*,-*-*-medium-r-normal--14-*,fixed",
+                                   &missingCharsets, &missingCharsetCount, &defaultText);
+    if (missingCharsets != nullptr) XFreeStringList(missingCharsets);
+    if (xlib->fontSet == nullptr) throw std::runtime_error("No usable X core font found");
     xlib->graphicsContext = XCreateGC(display, xlib->window, 0, nullptr);
-    XSetFont(display, xlib->graphicsContext, xlib->font->fid);
     xlib->backBuffer = XCreatePixmap(display, xlib->window, static_cast<unsigned>(width), static_cast<unsigned>(height),
                                      static_cast<unsigned>(DefaultDepth(display, screen)));
 
@@ -141,7 +144,7 @@ void AppWindow::releaseXResources() {
     if (display == nullptr) return;
     if (xlib->inputContext != nullptr) XDestroyIC(xlib->inputContext);
     if (xlib->inputMethod != nullptr) XCloseIM(xlib->inputMethod);
-    if (xlib->font != nullptr) XFreeFont(display, xlib->font);
+    if (xlib->fontSet != nullptr) XFreeFontSet(display, xlib->fontSet);
     if (xlib->graphicsContext != nullptr) XFreeGC(display, xlib->graphicsContext);
     if (xlib->backBuffer != 0) XFreePixmap(display, xlib->backBuffer);
     if (xlib->window != 0) XDestroyWindow(display, xlib->window);
@@ -245,13 +248,13 @@ void AppWindow::outlineRectangle(const ScreenRectangle& area, UiColor color) {
 
 void AppWindow::drawText(int x, int baselineY, std::string_view text, UiColor color) {
     XSetForeground(xlib->display, xlib->graphicsContext, xlib->colorPixels[static_cast<std::size_t>(color)]);
-    XDrawString(xlib->display, xlib->backBuffer, xlib->graphicsContext, x, baselineY, text.data(),
-                static_cast<int>(text.size()));
+    Xutf8DrawString(xlib->display, xlib->backBuffer, xlib->fontSet, xlib->graphicsContext, x, baselineY, text.data(),
+                    static_cast<int>(text.size()));
 }
 
 int AppWindow::textWidth(std::string_view text) const {
-    return XTextWidth(xlib->font, text.data(), static_cast<int>(text.size()));
+    return Xutf8TextEscapement(xlib->fontSet, text.data(), static_cast<int>(text.size()));
 }
 
-int AppWindow::fontAscent() const { return xlib->font->ascent; }
-int AppWindow::lineHeight() const { return xlib->font->ascent + xlib->font->descent + 4; }
+int AppWindow::fontAscent() const { return -XExtentsOfFontSet(xlib->fontSet)->max_logical_extent.y; }
+int AppWindow::lineHeight() const { return XExtentsOfFontSet(xlib->fontSet)->max_logical_extent.height + 4; }

@@ -48,6 +48,40 @@ CPace implemented from draft-irtf-cfrg-cpace-21 and checked against its Appendix
       Research: AppImage best practices (build on the oldest target), AppImage FUSE docs (extract-and-run in containers).
       First CI build found a missing `#include <algorithm>` in UI/Window.cpp (newer libstdc++ hid it) → fixed.
       Verified on the CI artifact: `objdump -T` newest GLIBC_2.35 (binary), 2.34/2.33/2.29 (bundled libs), no GLIBCXX.
+      CI also installs libpulse-dev (build) and the libpulse runtime (start-up tests) for the microphone feature.
+
+## 2026-12-07 (later): names and choosing someone's microphone
+
+**Request:** add a username, and let a listener choose which of another person's microphones they hear
+(or their default), only when that person allows it. Decisions with the user: listeners pick among the
+other person's devices just for themselves; consent is one checkbox, off by default.
+
+- [x] Research: PortAudio cannot pick PipeWire/Pulse sources by name → libpulse (async listing,
+      pa_simple recording); monitor sources excluded
+- [x] Network/CallMessages: fixed-size control messages (profile, devices, roster, choice, demand),
+      strict validation incl. UTF-8, control and bidi-override characters
+- [x] Network/CallSessionSharing: consent checked when a choice arrives, whenever demand is computed,
+      and on the owner's computer before recording; revoking or changing the list drops old choices;
+      ids of people who left are forgotten; control messages at a fixed 10 per second per peer
+- [x] Functions/CallWorker: background microphone listing (every 15 s while allowed), extra recordings only
+      for chosen microphones, per-listener mixes on the host, fallback to the default while a stream starts
+- [x] UI: name field, consent checkbox, "Hear:" button per participant, "Someone is listening to your: ...",
+      UTF-8 text drawing (XFontSet)
+- [x] Tests: message round trips and rejections, real microphone listing/recording, a crafted choice the host
+      never allowed is ignored, end-to-end consent on/off in both directions; ASan/UBSan/LSan clean
+- [x] Security review of the feature (no consent bypass found); all findings fixed:
+  - Choices could bind to a newcomer on a reused participant id (roster trimmed at 64 messages) → per-join
+    generation in RosterEntry/ChooseMicrophone, untrimmed full cycle plus a separate urgent queue, joins/leaves/
+    profile changes announced at once
+  - Stopping a recording could block the audio thread on a stuck device → capture state shared, never joined
+  - Stale demand after a quick consent off/on → cleared on change; recording only when the list version matches
+  - Zero-width/BOM/tag characters and names imitating "Host"/"Participant N" refused; `.monitor` names skipped,
+    internal device names never used as a fallback; malformed-message logging throttled
+- [x] Found while testing the fixes: a routine "consent off" profile re-queued an urgent demand every cycle and
+      starved the roster (names arrived late) → only real changes count, and at most 3 urgent messages in a row
+- [x] Found while testing: an earlier test wrote its UTF-8 test strings as the wrong characters (escaping), so
+      bidi/surrogate checks passed for the wrong reason → rewritten with raw strings, now really tested
+- [x] 92 self-test checks pass 5/5 runs; ASan/UBSan/LSan clean; fuzzing incl. control messages (417 edges) clean
 
 **Next**
 - [ ] Interactive GUI click-through by a human (see above)

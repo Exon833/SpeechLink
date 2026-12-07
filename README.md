@@ -34,17 +34,35 @@ What the password cannot protect against, by design:
 
 `SpeechLink-x86_64.AppImage` on the [Releases](https://github.com/Exon833/SpeechLink/releases) page runs on
 64-bit Linux with **glibc 2.35 or newer** (Ubuntu 22.04, Debian 12, Fedora 36 and later) and needs only
-libX11 and ALSA (`libasound`) from the system. Check it against `SHA256SUMS`, then `chmod +x` and run it.
+libX11, ALSA (`libasound`) and the PulseAudio client library (`libpulse`, also on PipeWire systems)
+from the system. Check it against `SHA256SUMS`, then `chmod +x` and run it.
 Releases from v1.0.1 on are built by [GitHub Actions](.github/workflows/appimage.yml) on Ubuntu 22.04;
 the v1.0.0 AppImage was built on Arch Linux and needs glibc 2.43.
+
+## Names and choosing someone's microphone
+
+- Everyone can type a **name** (optional, up to 32 bytes). It is shown to the others in the call and travels
+  only inside the encrypted channel. Names are not proof of identity: anyone with the password can pick any
+  name, so the **check code** is still what proves who you are talking to.
+- If someone has several microphones (for example a USB interface and a webcam), they can tick
+  **"Let others choose which of my microphones they hear"**. It is **off by default**. Only then are their
+  microphone names shared, and each listener gets a *Hear:* button on that person's row to switch between
+  their default microphone and the others. Every listener chooses only for themselves; everyone else keeps
+  hearing the default.
+- The owner sees "Someone is listening to your: ..." whenever one of their other microphones is in use,
+  and unticking the box stops it at once for everyone.
+- Microphones are listed through PulseAudio or PipeWire. Monitor sources (recordings of what the speakers
+  play) are never offered.
+- An observer of the network traffic can see that an extra microphone stream is being sent (more packets
+  per second), but not what is said or which microphone it is.
 
 ## Build
 
 Needs a C++20 compiler, CMake 3.20+, and development files for libsodium (1.0.22 or newer),
-Opus, PortAudio and libX11. On Arch Linux:
+Opus, PortAudio, libpulse and libX11. On Arch Linux:
 
 ```bash
-sudo pacman -S --needed base-devel cmake libsodium opus portaudio libx11
+sudo pacman -S --needed base-devel cmake libsodium opus portaudio libx11 libpulse
 ```
 
 ```bash
@@ -81,8 +99,8 @@ On a home network it works as is. If a firewall is active, allow the UDP port on
 | Folder | Contents |
 |---|---|
 | `Crypto/` | Password handshake (CPace + X-Wing + key schedule) and the encrypted packet channel |
-| `Network/` | UDP socket and the call session (participants, joins, throttling) |
-| `Audio/` | Microphone/speaker (PortAudio) and the Opus codec |
+| `Network/` | UDP socket, the call session (participants, joins, throttling), names and microphone choices |
+| `Audio/` | Microphone/speaker (PortAudio), named microphones (PulseAudio/PipeWire) and the Opus codec |
 | `UI/` | The window and widgets, drawn directly with Xlib |
 | `Functions/` | Call threads and mixing, secure memory, debug log |
 | `Main/` | Program entry and screen layout |

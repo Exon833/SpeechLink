@@ -4,6 +4,7 @@
 // Run:   mkdir -p build-fuzz/corpus && ./build-fuzz/speechlink_fuzz build-fuzz/corpus Tests/FuzzSeeds -max_total_time=600
 #include "Crypto/PasswordHandshake.hpp"
 #include "Crypto/SecureChannel.hpp"
+#include "Network/CallMessages.hpp"
 
 #include <sodium.h>
 
@@ -17,6 +18,14 @@ extern "C" int LLVMFuzzerTestOneInput(const unsigned char* data, std::size_t siz
     (void)initialized;
 
     const std::span<const unsigned char> packet(data, size);
+    if (size == channelPlaintextBytes) {  // what arrives inside the encrypted channel
+        ChannelPlaintext decrypted{};
+        std::copy(data, data + size, decrypted.begin());
+        if (const auto message = decodeControlMessage(decrypted)) {
+            // Anything accepted must re-encode to something that decodes the same way.
+            if (!decodeControlMessage(encodeControlMessage(*message))) __builtin_trap();
+        }
+    }
     ChannelPlaintext plaintext{};
     channel.openPacket(packet, plaintext);
     client.processServerHello(packet);
