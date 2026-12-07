@@ -7,6 +7,7 @@
 #include "Functions/CallWorker.hpp"
 #include "Functions/DebugLog.hpp"
 #include "Network/CallSession.hpp"
+#include "UI/FontRenderer.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -584,6 +585,60 @@ void testMicrophoneChoiceEndToEnd() {
           "Sharing: both stop cleanly");
 }
 
+void testFontRenderer() {
+    const std::span<const unsigned char> fontFile(embeddedFontData, embeddedFontSize);
+    std::optional<TrueTypeFont> font;
+    try {
+        font.emplace(fontFile, 40.0f / 3.0f);
+    } catch (const std::exception&) {
+    }
+    check(font.has_value(), "The embedded JetBrains Mono font loads");
+    if (!font) return;
+    check(std::fabs(font->advanceFor(U'A') - 8.0f) < 0.01f && std::fabs(font->advanceFor(U' ') - 8.0f) < 0.01f,
+          "Every character is exactly 8 pixels wide at the chosen size");
+    // Thin strokes (about 1.3 px at this size) are spread over two pixels; a full block must come out solid.
+    const GlyphBitmap& letterA = font->glyphFor(U'A');
+    const GlyphBitmap& fullBlock = font->glyphFor(U'\u2588');
+    const bool letterHasSmoothEdges = std::any_of(letterA.coverage.begin(), letterA.coverage.end(), [](std::uint8_t c) { return c > 0 && c < 255; });
+    const bool letterIsDark = *std::max_element(letterA.coverage.begin(), letterA.coverage.end()) > 200;
+    const auto solidCount = std::count(fullBlock.coverage.begin(), fullBlock.coverage.end(), std::uint8_t{255});
+    check(letterA.width > 3 && letterA.height > 6 && letterHasSmoothEdges && letterIsDark &&
+              solidCount > static_cast<long>(fullBlock.coverage.size() * 3 / 4),
+          "Letters get smooth (anti-aliased) edges and filled shapes come out solid");
+    check(font->glyphFor(U' ').coverage.empty(), "A space draws nothing");
+    check(font->glyphFor(U'é').top > font->glyphFor(U'e').top, "Accented letters (built from several pieces) get their accent");
+    check(!font->glyphFor(U'中').coverage.empty(), "Characters the font lacks show the font's 'missing' box");
+
+    std::string text = "A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80";
+    text += '\xFF';
+    std::vector<char32_t> decoded;
+    std::size_t position = 0;
+    for (char32_t codePoint = 0; nextCodePoint(text, position, codePoint);) decoded.push_back(codePoint);
+    check(decoded == std::vector<char32_t>{U'A', U'é', U'€', U'\U0001F600', U'�'},
+          "UTF-8 is decoded character by character; broken bytes become U+FFFD");
+
+    // A damaged font must never crash the program: it may refuse to load or draw nothing, nothing worse.
+    bool survived = true;
+    for (int round = 0; round < 200; ++round) {
+        std::vector<unsigned char> damaged(fontFile.begin(), fontFile.end());
+        for (int change = 0; change < 40; ++change) {
+            damaged[randombytes_uniform(static_cast<std::uint32_t>(damaged.size()))] = static_cast<unsigned char>(randombytes_uniform(256));
+        }
+        if (round % 50 == 0) damaged.resize(randombytes_uniform(static_cast<std::uint32_t>(damaged.size())));
+        try {
+            TrueTypeFont broken(damaged, 40.0f / 3.0f);
+            for (const char32_t codePoint : {U'A', U'g', U'é', U'€', U'@'}) {
+                (void)broken.glyphFor(codePoint);
+                (void)broken.advanceFor(codePoint);
+            }
+        } catch (const std::exception&) {
+        } catch (...) {
+            survived = false;
+        }
+    }
+    check(survived, "200 randomly damaged fonts are handled without crashing");
+}
+
 }  // namespace
 
 int main() {
@@ -598,6 +653,7 @@ int main() {
     testCallMessages();
     testMicrophoneListing();
     testMicrophoneChoiceEndToEnd();
+    testFontRenderer();
     std::printf("\n%s: %d failed check(s)\n", failedCheckCount == 0 ? "ALL PASSED" : "FAILURES", failedCheckCount);
     return failedCheckCount == 0 ? 0 : 1;
 }

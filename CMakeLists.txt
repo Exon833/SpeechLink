@@ -38,6 +38,16 @@ else()
     list(APPEND SPEECHLINK_COMPILE_FLAGS -D_FORTIFY_SOURCE=3) # conflicts with ASan, so only without it
 endif()
 
+# The bundled font (JetBrains Mono, SIL Open Font License 1.1, UI/Fonts/OFL.txt) is compiled into the
+# program, so the window needs no font files or font libraries at run time.
+set(EMBEDDED_FONT_FILE ${CMAKE_CURRENT_SOURCE_DIR}/UI/Fonts/JetBrainsMono-Regular.ttf)
+set(EMBEDDED_FONT_SOURCE ${CMAKE_CURRENT_BINARY_DIR}/EmbeddedFont.cpp)
+add_custom_command(OUTPUT ${EMBEDDED_FONT_SOURCE}
+    COMMAND ${CMAKE_COMMAND} -DINPUT=${EMBEDDED_FONT_FILE} -DOUTPUT=${EMBEDDED_FONT_SOURCE} -DARRAY_NAME=embeddedFont
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/UI/Fonts/EmbedFile.cmake
+    DEPENDS ${EMBEDDED_FONT_FILE} ${CMAKE_CURRENT_SOURCE_DIR}/UI/Fonts/EmbedFile.cmake
+    COMMENT "Embedding the JetBrains Mono font")
+
 # Everything except the window and main(), so the self-test and fuzzer can link it.
 add_library(speechlink_core STATIC
     Functions/DebugLog.cpp
@@ -51,7 +61,9 @@ add_library(speechlink_core STATIC
     Network/CallSessionSharing.cpp
     Audio/AudioDevice.cpp
     Audio/MicrophoneSources.cpp
-    Audio/VoiceCodec.cpp)
+    Audio/VoiceCodec.cpp
+    UI/FontRenderer.cpp
+    ${EMBEDDED_FONT_SOURCE})
 target_include_directories(speechlink_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(speechlink_core PUBLIC ${SPEECHLINK_COMPILE_FLAGS})
 target_link_options(speechlink_core PUBLIC ${SPEECHLINK_LINK_FLAGS})
@@ -61,6 +73,7 @@ target_link_libraries(speechlink_core PUBLIC
 add_executable(speechlink Main/Main.cpp UI/Window.cpp UI/Widgets.cpp)
 target_link_libraries(speechlink PRIVATE speechlink_core PkgConfig::XLIB)
 install(TARGETS speechlink RUNTIME DESTINATION bin)
+install(FILES LICENSE UI/Fonts/OFL.txt DESTINATION share/doc/speechlink)
 
 enable_testing()
 add_executable(speechlink_selftest Tests/SelfTest.cpp)

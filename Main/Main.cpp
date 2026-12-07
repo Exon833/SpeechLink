@@ -9,6 +9,7 @@
 #include "Functions/DebugLog.hpp"
 #include "UI/Widgets.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
@@ -30,6 +31,7 @@ struct ScreenState {
     bool muted = false;
     bool allowMicrophoneChoice = false;  // consent, off by default
     int focusedFieldId = NameField;
+    std::size_t participantScrollOffset = 0;  // first participant row shown, changed with the mouse wheel
     std::string formError;  // shown instead of the call status when the form is filled in wrong
     TextFieldText hostAddress;
     TextFieldText port{defaultPort};
@@ -102,9 +104,9 @@ void drawParticipantRow(UiFrame& frame, int y, const ParticipantInfo& participan
         window.drawText(margin + 95, y + 40, participant.checkCode, UiColor::Positive);
     }
     if (participant.levelKnown) drawLevelMeter(window, {margin + 165, y + 31, 90, 10}, participant.level);
-    const ScreenRectangle chooser{margin + contentWidth - 230, y + 26, 222, 22};
+    const ScreenRectangle chooser{margin + 265, y + 26, contentWidth - 273, 22};  // right of the meter, 10 px gap
     if (!participant.allowsMicrophoneChoice || participant.microphones.empty()) {
-        window.drawText(chooser.x + 6, y + 41, "Default microphone only", UiColor::DimText);
+        window.drawText(chooser.x + 6, y + 40, "Default microphone only", UiColor::DimText);
         return;
     }
     const std::string current = participant.chosenMicrophone < participant.microphones.size()
@@ -174,7 +176,7 @@ void drawScreen(AppWindow& window, const UserInput& input, ScreenState& state, C
     y += 12;
     const bool showFormError = !state.formError.empty() && formEnabled;
     y = drawWrappedText(window, margin, y, contentWidth, showFormError ? state.formError : status.message,
-                        showFormError ? UiColor::Danger : UiColor::Text);
+                        showFormError ? UiColor::DangerText : UiColor::Text);
     if (status.failedJoinAttempts > 0 || status.joinsPaused) {
         y = drawWrappedText(window, margin, y + 4, contentWidth,
                             status.joinsPaused
@@ -182,7 +184,7 @@ void drawScreen(AppWindow& window, const UserInput& input, ScreenState& state, C
                                               "guessing the password. Restart hosting (ideally with a new password) to reset.")
                                 : std::format("Warning: {} failed join attempt(s) in the last hour. Someone may be guessing "
                                               "the password.", status.failedJoinAttempts),
-                            UiColor::Danger);
+                            UiColor::DangerText);
     }
     if (!status.microphonesOthersHear.empty()) {
         std::string heard;
@@ -201,16 +203,26 @@ void drawScreen(AppWindow& window, const UserInput& input, ScreenState& state, C
                                        : std::string("In the call (compare the host's check code out loud)"),
                         UiColor::DimText);
         y += 24;
-        std::size_t shownCount = 0;
-        for (const ParticipantInfo& participant : status.participants) {
-            if (y + 52 > windowHeight - 30) break;
-            drawParticipantRow(frame, y, participant, worker);
+        // Rows are 52 px tall with 6 px between them. When not everyone fits, one line is kept free for the
+        // scroll hint and the mouse wheel moves through the list, so every person can be reached.
+        const int listBottom = windowHeight - 30;
+        const std::size_t total = status.participants.size();
+        const auto rowsFitting = [&](int bottom) { return static_cast<std::size_t>(std::max(0, (bottom - y + 6) / 58)); };
+        const std::size_t visibleRows = total <= rowsFitting(listBottom)
+                                            ? total
+                                            : std::max<std::size_t>(1, rowsFitting(listBottom - window.lineHeight()));
+        const std::size_t largestOffset = total - std::min(total, visibleRows);
+        const long requestedOffset = static_cast<long>(state.participantScrollOffset) + input.scrollSteps;
+        state.participantScrollOffset = static_cast<std::size_t>(std::clamp<long>(requestedOffset, 0, static_cast<long>(largestOffset)));
+        for (std::size_t row = 0; row < visibleRows && state.participantScrollOffset + row < total; ++row) {
+            drawParticipantRow(frame, y, status.participants[state.participantScrollOffset + row], worker);
             y += 58;
-            ++shownCount;
         }
-        if (shownCount < status.participants.size()) {
+        if (visibleRows < total) {
+            const std::size_t below = total - state.participantScrollOffset - std::min(visibleRows, total - state.participantScrollOffset);
             window.drawText(margin, y + window.fontAscent(),
-                            std::format("and {} more not shown", status.participants.size() - shownCount), UiColor::DimText);
+                            std::format("Scroll with the mouse wheel: {} above, {} below", state.participantScrollOffset, below),
+                            UiColor::DimText);
         }
     }
     window.drawText(margin, windowHeight - 12, "Free software, GNU GPL v3 or later", UiColor::DimText);

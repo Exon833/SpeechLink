@@ -1,4 +1,4 @@
-// SpeechLink - the program window, drawn directly with Xlib (no GUI toolkit).
+// SpeechLink - the program window: Xlib for the window and input, everything else drawn by this program.
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Xlib headers stay inside Window.cpp: they define macros such as None, Success and Bool
@@ -17,7 +17,7 @@ struct ScreenRectangle {
     }
 };
 
-enum class UiColor { Background, Panel, Border, Text, DimText, Accent, AccentText, Danger, Positive, Field, Meter, Count };
+enum class UiColor { Background, Panel, Border, Text, DimText, Accent, AccentText, Danger, DangerText, Positive, Field, Meter, Count };
 
 // Everything the user did since the previous frame. Typed text can be password characters, so it
 // lives in a fixed buffer (never reallocated, so no stray copies) that is wiped when the frame is done.
@@ -33,6 +33,7 @@ struct UserInput {
     std::array<char, 256> typedBytes{};
     std::size_t typedLength = 0;
     int backspaceCount = 0;
+    int scrollSteps = 0;  // mouse wheel: negative = up, positive = down
     bool tabPressed = false, enterPressed = false, closeRequested = false;
 };
 
@@ -50,6 +51,8 @@ public:
 
     void fillRectangle(const ScreenRectangle& area, UiColor color);
     void outlineRectangle(const ScreenRectangle& area, UiColor color);
+    void fillEllipse(const ScreenRectangle& area, UiColor color);  // the ellipse inside the area
+    void outlineEllipse(const ScreenRectangle& area, UiColor color);
     void drawText(int x, int baselineY, std::string_view text, UiColor color);
     int textWidth(std::string_view text) const;
     int fontAscent() const;
@@ -58,6 +61,7 @@ public:
 private:
     struct XlibState;
     void createWindow(int width, int height, const char* title);
+    void paintEllipse(const ScreenRectangle& area, UiColor color, bool outlineOnly);
     void releaseXResources();
     std::unique_ptr<XlibState> xlib;
 };

@@ -40,7 +40,8 @@ cp "$project_directory/Packaging/speechlink.desktop" "$app_directory/"
 cp "$project_directory/Packaging/speechlink.desktop" "$app_directory/usr/share/applications/"
 cp "$project_directory/Packaging/speechlink.svg" "$app_directory/"
 cp "$project_directory/Packaging/speechlink.svg" "$app_directory/usr/share/icons/hicolor/scalable/apps/"
-cp "$project_directory/LICENSE" "$project_directory/README.md" "$app_directory/usr/share/doc/speechlink/"
+cp "$project_directory/LICENSE" "$project_directory/README.md" "$project_directory/UI/Fonts/OFL.txt" \
+   "$app_directory/usr/share/doc/speechlink/"  # OFL: the font licence must ship with the font
 
 runtime_arguments=()
 [ $# -ge 1 ] && runtime_arguments=(--runtime-file "$1")

@@ -95,9 +95,9 @@ bool drawButton(UiFrame& frame, const ScreenRectangle& area, std::string_view fu
 
 bool drawRadioOption(UiFrame& frame, const ScreenRectangle& area, std::string_view label, bool selected, bool enabled) {
     const ScreenRectangle circle{area.x, area.y + (area.height - 14) / 2, 14, 14};
-    frame.window.fillRectangle(circle, UiColor::Field);
-    frame.window.outlineRectangle(circle, enabled ? UiColor::Text : UiColor::Border);
-    if (selected) frame.window.fillRectangle({circle.x + 4, circle.y + 4, 6, 6}, enabled ? UiColor::Accent : UiColor::DimText);
+    frame.window.fillEllipse(circle, UiColor::Field);
+    frame.window.outlineEllipse(circle, enabled ? UiColor::Text : UiColor::Border);
+    if (selected) frame.window.fillEllipse({circle.x + 3, circle.y + 3, 8, 8}, enabled ? UiColor::Accent : UiColor::DimText);
     frame.window.drawText(area.x + 22, verticallyCenteredBaseline(frame.window, area), label,
                           enabled ? UiColor::Text : UiColor::DimText);
     return enabled && frame.input.mouseClicked && area.contains(frame.input.mouseX, frame.input.mouseY);

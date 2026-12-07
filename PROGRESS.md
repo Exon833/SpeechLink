@@ -72,7 +72,31 @@ other person's devices just for themselves; consent is one checkbox, off by defa
       bidi/surrogate checks passed for the wrong reason → rewritten with raw strings, now really tested
 - [x] 92 self-test checks pass 5/5 runs; ASan/UBSan/LSan clean; fuzzing incl. control messages (417 edges) clean
 
+## 2026-12-07 (evening): visual inspection, scrolling and JetBrains Mono
+
+- [x] Visual inspection agent: round radio buttons, row meter/button overlap, "and N more" over the footer,
+      readable red text (new DangerText colour), redraw storm fixed (880 → 20 frames/s via no graphics exposures)
+- [x] Participant list scrolls with the mouse wheel when the call does not fit ("N above, N below")
+- [x] JetBrains Mono (OFL 1.1, from the Arch ttf-jetbrains-mono 2.304 package) bundled in UI/Fonts/ and compiled
+      into the program by CMake (UI/Fonts/EmbedFile.cmake); OFL.txt installed and shipped in the AppImage
+- [x] Own TrueType renderer (UI/FontRenderer): bounds-checked table reading incl. composite glyphs, signed-area
+      accumulation rasterizer (font-rs method); window now draws into its own pixel buffer (XPutImage per frame)
+      with anti-aliased circles; 13⅓ px so every character is exactly 8 px wide
+- [x] Tests: font loads, exact advance, smooth edges, composite accents, missing-character box, UTF-8 decoding,
+      200 randomly damaged fonts without a crash; fuzzer gained a font-patching mode
+
 **Next**
 - [ ] Portable AppImage: built on Arch it needs glibc 2.43+. Build it on an older distribution in GitHub
       Actions (libsodium 1.0.22 from source there, as distributions ship older versions)
 - [ ] Interactive GUI click-through by a human (see above)
+
+## 2026-12-07 (evening): visual inspection of every screen state
+- [x] Screenshots of idle host/join, form errors, connecting, ending, in-call host/joiner, long names,
+      15 participants, paused joins (scratch preview with fake data + two real instances on 127.0.0.1)
+- [x] Radio buttons were square like the checkbox → round (new `AppWindow::fillEllipse`/`outlineEllipse`)
+- [x] Participant row: level meter ran under the "Hear:" button and touched "Default microphone only" → moved right
+- [x] "and N more not shown" could be drawn on top of the footer → space reserved for it
+- [x] Red error/warning text was 4.0:1 contrast → new `DangerText` colour (5.9:1)
+- [x] Without a Unicode core font (this machine has only `fixed`, ISO8859-1) non-Latin names showed as random
+      Latin letters → shown as '?' plus one warning in the log
+- [x] Event loop redrew ~880 times a second (NoExpose event after every XCopyArea) → graphics exposures off, 20/s

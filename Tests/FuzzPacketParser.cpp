@@ -5,6 +5,9 @@
 #include "Crypto/PasswordHandshake.hpp"
 #include "Crypto/SecureChannel.hpp"
 #include "Network/CallMessages.hpp"
+#include "UI/FontRenderer.hpp"
+
+#include <vector>
 
 #include <sodium.h>
 
@@ -18,6 +21,21 @@ extern "C" int LLVMFuzzerTestOneInput(const unsigned char* data, std::size_t siz
     (void)initialized;
 
     const std::span<const unsigned char> packet(data, size);
+    if (size >= 6 && data[0] == 'F') {
+        // Font mode: patch the bundled font at fuzzer-chosen places, then load it and draw a few characters.
+        std::vector<unsigned char> font(embeddedFontData, embeddedFontData + embeddedFontSize);
+        for (std::size_t position = 1; position + 5 <= size; position += 5) {
+            const std::uint32_t offset = (std::uint32_t{data[position]} << 24) | (std::uint32_t{data[position + 1]} << 16) |
+                                         (std::uint32_t{data[position + 2]} << 8) | data[position + 3];
+            font[offset % font.size()] = data[position + 4];
+        }
+        try {
+            TrueTypeFont patched(font, 40.0f / 3.0f);
+            for (const char32_t codePoint : {U'A', U'g', U'\u00E9', U'\u20AC'}) (void)patched.glyphFor(codePoint);
+        } catch (const std::exception&) {
+        }
+        return 0;
+    }
     if (size == channelPlaintextBytes) {  // what arrives inside the encrypted channel
         ChannelPlaintext decrypted{};
         std::copy(data, data + size, decrypted.begin());

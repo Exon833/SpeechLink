@@ -4,6 +4,8 @@ End-to-end encrypted voice calls between computers, with no server in the middle
 One person **hosts** a call, up to 15 others **join** it with the host's address and a shared password.
 
 Free software under the **GNU General Public License v3 or later** (see [LICENSE](LICENSE)).
+The bundled font, **JetBrains Mono**, is © The JetBrains Mono Project Authors under the
+**SIL Open Font License 1.1** (see [UI/Fonts/OFL.txt](UI/Fonts/OFL.txt)).
 
 ## How it protects the call
 
@@ -63,6 +65,10 @@ cmake --build build -j
 ./build/speechlink
 ```
 
+The window draws everything itself: Xlib only provides the window and input. Text is rendered from
+the JetBrains Mono font that CMake compiles into the program, so no font files or font libraries are
+needed at run time, and names in most scripts (Latin, Greek, Cyrillic and more) show correctly.
+
 Debugging stays on in every build: debug symbols, assertions, and an always-on log at
 `~/.local/state/speechlink/speechlink.log` (owner-readable only; never contains keys or passwords).
 
@@ -92,7 +98,7 @@ On a home network it works as is. If a firewall is active, allow the UDP port on
 | `Crypto/` | Password handshake (CPace + X-Wing + key schedule) and the encrypted packet channel |
 | `Network/` | UDP socket, the call session (participants, joins, throttling), names and microphone choices |
 | `Audio/` | Microphone/speaker (PortAudio), named microphones (PulseAudio/PipeWire) and the Opus codec |
-| `UI/` | The window and widgets, drawn directly with Xlib |
+| `UI/` | The window and widgets, and a small TrueType renderer for the bundled JetBrains Mono font (`UI/Fonts/`) |
 | `Functions/` | Call threads and mixing, secure memory, debug log |
 | `Main/` | Program entry and screen layout |
 | `Tests/` | Self-test and fuzzing harness |
