@@ -84,7 +84,7 @@ jobs:
           newest_glibc=$(objdump -T build-appimage/AppDir/usr/bin/speechlink build-appimage/AppDir/usr/lib/* \
                          | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n 1)
           echo "Newest glibc symbol version needed: $newest_glibc"
-          [ "$(printf '%s\n' "$newest_glibc" "$oldest_supported_glibc" | sort -V | tail -n 1)" = "$oldest_supported_glibc" ] \
+          [ -n "$newest_glibc" ] && [ "$(printf '%s\n' "$newest_glibc" "$oldest_supported_glibc" | sort -V | tail -n 1)" = "$oldest_supported_glibc" ] \
             || { echo "::error::Needs glibc $newest_glibc, newer than $oldest_supported_glibc"; exit 1; }
           ! objdump -p build-appimage/AppDir/usr/bin/speechlink build-appimage/AppDir/usr/lib/* | grep -E 'NEEDED +lib(jack|stdc\+\+)' \
             || { echo "::error::Unexpected dependency on libjack or libstdc++"; exit 1; }
