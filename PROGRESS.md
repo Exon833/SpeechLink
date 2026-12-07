@@ -46,6 +46,8 @@ CPace implemented from draft-irtf-cfrg-cpace-21 and checked against its Appendix
       libstdc++. CI fails if any GLIBC symbol is newer than 2.35, then starts the AppImage on Ubuntu 22.04,
       Debian 12, Fedora and Arch. Runs on PRs, manual dispatch and `v*` tags (tags attach it to the release).
       Research: AppImage best practices (build on the oldest target), AppImage FUSE docs (extract-and-run in containers).
+      First CI build found a missing `#include <algorithm>` in UI/Window.cpp (newer libstdc++ hid it) → fixed.
+      Verified on the CI artifact: `objdump -T` newest GLIBC_2.35 (binary), 2.34/2.33/2.29 (bundled libs), no GLIBCXX.
 
 **Next**
 - [ ] Interactive GUI click-through by a human (see above)
