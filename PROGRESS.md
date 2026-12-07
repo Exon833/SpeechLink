@@ -34,6 +34,12 @@ CPace implemented from draft-irtf-cfrg-cpace-21 and checked against its Appendix
 - [x] Self-test: 66 checks incl. cookie flow and two real CallWorkers end to end; ASan/UBSan/LSan clean; fuzzing clean
 - [ ] Interactive GUI click-through (automated clicking is blocked by GNOME Wayland; needs a human)
 
+- [x] AppImage built (Packaging/build-appimage.sh) with the type2 runtime (SHA-256 checked against GitHub's
+      published digest); smoke-tested: starts, opens the window, uses its bundled libraries
+- [x] Published: https://github.com/Exon833/SpeechLink (public, GPL-3.0-or-later), release v1.0.0 with
+      SpeechLink-x86_64.AppImage and SHA256SUMS. Commits use the GitHub no-reply address.
+
 **Next**
-- [ ] AppImage (Packaging/), using the installed appimagetool
-- [ ] Publish to GitHub (needs the user's go-ahead)
+- [ ] Portable AppImage: built on Arch it needs glibc 2.43+. Build it on an older distribution in GitHub
+      Actions (libsodium 1.0.22 from source there, as distributions ship older versions)
+- [ ] Interactive GUI click-through by a human (see above)
