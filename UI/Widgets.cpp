@@ -61,8 +61,30 @@ SecureBuffer TextFieldText::secureCopy() const {
 
 // ---------------- Widgets ----------------
 
-bool drawButton(UiFrame& frame, const ScreenRectangle& area, std::string_view label, bool enabled, UiColor fillColor) {
+std::string fitText(AppWindow& window, std::string_view text, int maximumWidth) {
+    if (window.textWidth(text) <= maximumWidth) return std::string(text);
+    std::string shortened(text);
+    while (!shortened.empty() && window.textWidth(shortened + "...") > maximumWidth) {
+        // Remove one whole UTF-8 character: its continuation bytes, then its first byte.
+        while (!shortened.empty() && isUtf8ContinuationByte(static_cast<unsigned char>(shortened.back()))) shortened.pop_back();
+        if (!shortened.empty()) shortened.pop_back();
+    }
+    return shortened + "...";
+}
+
+bool drawCheckbox(UiFrame& frame, const ScreenRectangle& area, std::string_view label, bool checked, bool enabled) {
+    const ScreenRectangle box{area.x, area.y + (area.height - 14) / 2, 14, 14};
+    frame.window.fillRectangle(box, UiColor::Field);
+    frame.window.outlineRectangle(box, enabled ? UiColor::Text : UiColor::Border);
+    if (checked) frame.window.fillRectangle({box.x + 3, box.y + 3, 8, 8}, enabled ? UiColor::Positive : UiColor::DimText);
+    frame.window.drawText(area.x + 22, verticallyCenteredBaseline(frame.window, area), label,
+                          enabled ? UiColor::Text : UiColor::DimText);
+    return enabled && frame.input.mouseClicked && area.contains(frame.input.mouseX, frame.input.mouseY);
+}
+
+bool drawButton(UiFrame& frame, const ScreenRectangle& area, std::string_view fullLabel, bool enabled, UiColor fillColor) {
     const bool hovered = enabled && area.contains(frame.input.mouseX, frame.input.mouseY);
+    const std::string label = fitText(frame.window, fullLabel, area.width - 12);
     frame.window.fillRectangle(area, enabled ? fillColor : UiColor::Panel);
     frame.window.outlineRectangle(area, hovered ? UiColor::Text : UiColor::Border);
     const int labelX = area.x + (area.width - frame.window.textWidth(label)) / 2;

@@ -6,6 +6,7 @@
 #include "Functions/SecureMemory.hpp"
 #include "UI/Window.hpp"
 
+#include <string>
 #include <string_view>
 
 // Text typed into a field. Kept in locked, wiped memory because one of the fields is the password.
@@ -35,6 +36,9 @@ struct UiFrame {
 
 bool drawButton(UiFrame& frame, const ScreenRectangle& area, std::string_view label, bool enabled, UiColor fillColor);
 bool drawRadioOption(UiFrame& frame, const ScreenRectangle& area, std::string_view label, bool selected, bool enabled);
+bool drawCheckbox(UiFrame& frame, const ScreenRectangle& area, std::string_view label, bool checked, bool enabled);
+// Shortens text with "..." (never splitting a UTF-8 character) until it fits maximumWidth pixels.
+std::string fitText(AppWindow& window, std::string_view text, int maximumWidth);
 // Draws a caption above the box; when focused and enabled, applies this frame's typing to the text.
 void drawTextField(UiFrame& frame, int fieldId, const ScreenRectangle& area, std::string_view caption,
                    TextFieldText& text, bool masked, bool enabled);

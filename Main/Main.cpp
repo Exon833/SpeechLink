@@ -17,21 +17,23 @@
 
 namespace {
 
-constexpr int windowWidth = 480;
-constexpr int windowHeight = 640;
+constexpr int windowWidth = 520;
+constexpr int windowHeight = 780;
 constexpr int margin = 20;
 constexpr int contentWidth = windowWidth - 2 * margin;
 constexpr char defaultPort[] = "47800";
 
-enum FieldId { HostAddressField = 1, PortField = 2, PasswordField = 3 };
+enum FieldId { HostAddressField = 1, PortField = 2, NameField = 3, PasswordField = 4 };
 
 struct ScreenState {
     bool hostMode = true;
     bool muted = false;
-    int focusedFieldId = PasswordField;
+    bool allowMicrophoneChoice = false;  // consent, off by default
+    int focusedFieldId = NameField;
     std::string formError;  // shown instead of the call status when the form is filled in wrong
     TextFieldText hostAddress;
     TextFieldText port{defaultPort};
+    TextFieldText name;
     TextFieldText password;
 };
 
@@ -52,6 +54,10 @@ void startCall(ScreenState& state, CallWorker& worker) {
         state.formError = "Enter the host's address (IP or name).";
         return;
     }
+    if (state.name.view().size() > maximumNameBytes || !isDisplayableText(state.name.view())) {
+        state.formError = std::format("Your name may be at most {} bytes long.", maximumNameBytes);
+        return;
+    }
     if (state.password.overflowed()) {
         state.formError = "The password is too long (at most 256 bytes). Remove some characters.";
         return;
@@ -63,18 +69,49 @@ void startCall(ScreenState& state, CallWorker& worker) {
     state.formError.clear();
     SecureBuffer password = state.password.secureCopy();
     state.password.clear();  // the field is emptied as soon as the call starts
+    const std::string name(state.name.view());
     if (state.hostMode) {
-        worker.startHosting(*port, std::move(password));
+        worker.startHosting(*port, std::move(password), name);
     } else {
-        worker.startJoining(std::string(state.hostAddress.view()), *port, std::move(password));
+        worker.startJoining(std::string(state.hostAddress.view()), *port, std::move(password), name);
     }
 }
 
 void moveFocusToNextField(ScreenState& state) {
-    if (state.hostMode) {
-        state.focusedFieldId = state.focusedFieldId == PortField ? PasswordField : PortField;
-    } else {
-        state.focusedFieldId = state.focusedFieldId % 3 + 1;
+    static constexpr int hostOrder[] = {PortField, NameField, PasswordField};
+    static constexpr int joinOrder[] = {HostAddressField, PortField, NameField, PasswordField};
+    const std::span<const int> order = state.hostMode ? std::span<const int>(hostOrder) : std::span<const int>(joinOrder);
+    const auto current = std::find(order.begin(), order.end(), state.focusedFieldId);
+    state.focusedFieldId = (current == order.end() || current + 1 == order.end()) ? order.front() : *(current + 1);
+}
+
+// The microphone choice cycles: their default, then each microphone they share, then back to default.
+std::uint8_t nextMicrophoneChoice(const ParticipantInfo& participant) {
+    if (participant.chosenMicrophone == defaultMicrophoneChoice) return participant.microphones.empty() ? defaultMicrophoneChoice : 0;
+    const std::size_t next = participant.chosenMicrophone + 1u;
+    return next < participant.microphones.size() ? static_cast<std::uint8_t>(next) : defaultMicrophoneChoice;
+}
+
+void drawParticipantRow(UiFrame& frame, int y, const ParticipantInfo& participant, CallWorker& worker) {
+    AppWindow& window = frame.window;
+    window.fillRectangle({margin, y, contentWidth, 52}, UiColor::Panel);
+    window.drawText(margin + 8, y + 18, fitText(window, participant.name, 150), UiColor::Text);
+    window.drawText(margin + 165, y + 18, fitText(window, participant.detail, contentWidth - 175), UiColor::DimText);
+    if (!participant.checkCode.empty()) {
+        window.drawText(margin + 8, y + 40, "check code", UiColor::DimText);
+        window.drawText(margin + 95, y + 40, participant.checkCode, UiColor::Positive);
+    }
+    if (participant.levelKnown) drawLevelMeter(window, {margin + 165, y + 31, 90, 10}, participant.level);
+    const ScreenRectangle chooser{margin + contentWidth - 230, y + 26, 222, 22};
+    if (!participant.allowsMicrophoneChoice || participant.microphones.empty()) {
+        window.drawText(chooser.x + 6, y + 41, "Default microphone only", UiColor::DimText);
+        return;
+    }
+    const std::string current = participant.chosenMicrophone < participant.microphones.size()
+                                    ? participant.microphones[participant.chosenMicrophone]
+                                    : std::string("default microphone");
+    if (drawButton(frame, chooser, "Hear: " + current, true, UiColor::Field)) {
+        worker.chooseMicrophone(participant.participantId, nextMicrophoneChoice(participant));
     }
 }
 
@@ -91,15 +128,18 @@ void drawScreen(AppWindow& window, const UserInput& input, ScreenState& state, C
     int y = 56;
     if (drawRadioOption(frame, {margin, y, 200, 22}, "Host a call", state.hostMode, formEnabled)) {
         state.hostMode = true;
-        if (state.focusedFieldId == HostAddressField) state.focusedFieldId = PasswordField;
+        if (state.focusedFieldId == HostAddressField) state.focusedFieldId = NameField;
     }
-    if (drawRadioOption(frame, {margin + 220, y, 200, 22}, "Join a call", !state.hostMode, formEnabled)) {
+    if (drawRadioOption(frame, {margin + 240, y, 200, 22}, "Join a call", !state.hostMode, formEnabled)) {
         state.hostMode = false;
     }
     y += 54;
     drawTextField(frame, HostAddressField, {margin, y, contentWidth - 110, 28}, "Host address (IP or name)",
                   state.hostAddress, false, formEnabled && !state.hostMode);
     drawTextField(frame, PortField, {margin + contentWidth - 100, y, 100, 28}, "Port", state.port, false, formEnabled);
+    y += 56;
+    drawTextField(frame, NameField, {margin, y, contentWidth, 28}, "Your name (shown to the others, optional)",
+                  state.name, false, formEnabled);
     y += 56;
     drawTextField(frame, PasswordField, {margin, y, contentWidth, 28}, "Password (at least 12 characters, same for everyone)",
                   state.password, true, formEnabled);
@@ -122,14 +162,20 @@ void drawScreen(AppWindow& window, const UserInput& input, ScreenState& state, C
         state.muted = !state.muted;
         worker.setMuted(state.muted);
     }
-    y += 50;
+    y += 44;
+    if (drawCheckbox(frame, {margin, y, contentWidth, 22}, "Let others choose which of my microphones they hear",
+                     state.allowMicrophoneChoice, true)) {
+        state.allowMicrophoneChoice = !state.allowMicrophoneChoice;
+        worker.setAllowMicrophoneChoice(state.allowMicrophoneChoice);
+    }
+    y += 32;
 
     window.fillRectangle({margin, y, contentWidth, 1}, UiColor::Border);
     y += 12;
     const bool showFormError = !state.formError.empty() && formEnabled;
     y = drawWrappedText(window, margin, y, contentWidth, showFormError ? state.formError : status.message,
                         showFormError ? UiColor::Danger : UiColor::Text);
-    if (status.failedJoinAttempts > 0) {
+    if (status.failedJoinAttempts > 0 || status.joinsPaused) {
         y = drawWrappedText(window, margin, y + 4, contentWidth,
                             status.joinsPaused
                                 ? std::string("Joining is paused: 100 joins failed in the last hour, so someone may be "
@@ -137,6 +183,11 @@ void drawScreen(AppWindow& window, const UserInput& input, ScreenState& state, C
                                 : std::format("Warning: {} failed join attempt(s) in the last hour. Someone may be guessing "
                                               "the password.", status.failedJoinAttempts),
                             UiColor::Danger);
+    }
+    if (!status.microphonesOthersHear.empty()) {
+        std::string heard;
+        for (const std::string& microphone : status.microphonesOthersHear) heard += (heard.empty() ? "" : ", ") + microphone;
+        y = drawWrappedText(window, margin, y + 4, contentWidth, "Someone is listening to your: " + heard, UiColor::Positive);
     }
     y += 10;
     window.drawText(margin, y + window.fontAscent(), "Your microphone", UiColor::DimText);
@@ -147,17 +198,19 @@ void drawScreen(AppWindow& window, const UserInput& input, ScreenState& state, C
         window.drawText(margin, y + window.fontAscent(),
                         status.hosting ? std::format("In the call ({} of {} people)", status.participants.size() + 1,
                                                      maximumCallParticipants)
-                                       : std::string("Check code - read it out loud and compare:"),
+                                       : std::string("In the call (compare the host's check code out loud)"),
                         UiColor::DimText);
         y += 24;
+        std::size_t shownCount = 0;
         for (const ParticipantInfo& participant : status.participants) {
-            if (y > windowHeight - 40) break;
-            window.fillRectangle({margin, y, contentWidth, 46}, UiColor::Panel);
-            window.drawText(margin + 8, y + 18, participant.label, UiColor::Text);
-            window.drawText(margin + 8, y + 37, "check code", UiColor::DimText);
-            window.drawText(margin + 100, y + 37, participant.checkCode, UiColor::Positive);
-            drawLevelMeter(window, {margin + contentWidth - 130, y + 27, 120, 10}, participant.level);
-            y += 52;
+            if (y + 52 > windowHeight - 30) break;
+            drawParticipantRow(frame, y, participant, worker);
+            y += 58;
+            ++shownCount;
+        }
+        if (shownCount < status.participants.size()) {
+            window.drawText(margin, y + window.fontAscent(),
+                            std::format("and {} more not shown", status.participants.size() - shownCount), UiColor::DimText);
         }
     }
     window.drawText(margin, windowHeight - 12, "Free software, GNU GPL v3 or later", UiColor::DimText);

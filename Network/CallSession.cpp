@@ -166,10 +166,10 @@ void CallSession::handleDecryptedMessage(ConnectedPeer& peer, const ChannelPlain
     } else if (kind == VoiceMessageKind::Audio && payloadLength == encodedVoiceFrameBytes) {
         EncodedVoiceFrame frame{};
         std::copy_n(plaintext.begin() + 2, encodedVoiceFrameBytes, frame.begin());
-        peer.receivedFrames.push_back(frame);
-        while (peer.receivedFrames.size() > maximumQueuedFramesPerPeer) peer.receivedFrames.pop_front();
+        peer.defaultStream.receivedFrames.push_back(frame);
+        while (peer.defaultStream.receivedFrames.size() > maximumQueuedFramesPerPeer) peer.defaultStream.receivedFrames.pop_front();
     } else {
-        logWarning("Authentic but malformed message from {} (kind {}, length {})", peer.label, kind, payloadLength);
+        handleSharingMessageLocked(peer, plaintext);  // names, microphone lists, choices, other microphones
     }
 }
 
@@ -199,13 +199,20 @@ void CallSession::sendHangUpToEveryone() {
 void CallSession::removeSilentOrHungUpPeers() {
     std::lock_guard lock(peersMutex);
     const auto now = Clock::now();
+    std::vector<std::uint8_t> removedIds;
     std::erase_if(peers, [&](const std::unique_ptr<ConnectedPeer>& peer) {
         const bool silent = now - peer->lastAuthenticPacketTime > peerSilenceTimeout;
         if (!silent && !peer->hungUp) return false;
         logInfo("{} {}", peer->label, peer->hungUp ? "left the call" : "stopped responding and was removed");
         if (!hosting) endCall(peer->hungUp ? "The host ended the call." : "The connection to the host was lost.");
+        removedIds.push_back(peer->participantId);
         return true;
     });
+    // A later joiner may get the same id, so choices about people who left are forgotten.
+    if (hosting && !removedIds.empty()) {
+        for (const std::uint8_t id : removedIds) forgetChoicesOfOwnerLocked(id);
+        announceRosterChangeLocked(std::nullopt);
+    }
 }
 
 void CallSession::endCall(const std::string& reason) {
@@ -216,13 +223,6 @@ void CallSession::endCall(const std::string& reason) {
 std::string CallSession::endReason() {
     std::lock_guard lock(endReasonMutex);
     return endReasonText;
-}
-
-std::vector<ParticipantInfo> CallSession::participantList() {
-    std::lock_guard lock(peersMutex);
-    std::vector<ParticipantInfo> list;
-    for (const auto& peer : peers) list.push_back({peer->label, peer->checkCode, peer->level});
-    return list;
 }
 
 // ---------------- Hosting side ----------------
@@ -404,7 +404,12 @@ void CallSession::collectFinishedHandshakes() {
 void CallSession::promotePendingToPeer(std::size_t pendingIndex, const ChannelPlaintext* firstMessage) {
     PendingHandshake& pending = pendingHandshakes[pendingIndex];
     auto peer = std::make_unique<ConnectedPeer>();
-    peer->label = std::format("Participant {} ({})", nextParticipantNumber++, pending.address.toString());
+    {
+        std::lock_guard lock(peersMutex);
+        peer->participantId = lowestFreeParticipantIdLocked();
+        peer->joinGeneration = nextJoinGeneration++;
+    }
+    peer->label = std::format("Participant {} ({})", peer->participantId, pending.address.toString());
     peer->checkCode = pending.checkCode;
     peer->address = pending.address;
     peer->channel = std::move(pending.channel);
@@ -419,7 +424,9 @@ void CallSession::promotePendingToPeer(std::size_t pendingIndex, const ChannelPl
     pendingHandshakes.erase(pendingHandshakes.begin() + static_cast<std::ptrdiff_t>(pendingIndex));
     std::lock_guard lock(peersMutex);
     if (firstMessage != nullptr) handleDecryptedMessage(*peer, *firstMessage);
+    const std::uint8_t newId = peer->participantId;
     peers.push_back(std::move(peer));
+    announceRosterChangeLocked(newId);
 }
 
 void CallSession::expireOldPendingHandshakes() {
