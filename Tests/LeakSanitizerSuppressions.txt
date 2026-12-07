@@ -1,0 +1,4 @@
+# Leaks inside third-party libraries that SpeechLink cannot free (one-time allocations made by
+# ALSA plugins and the dynamic loader while PortAudio probes sound devices). Our own code is not suppressed.
+leak:libasound.so
+leak:_dl_catch_exception

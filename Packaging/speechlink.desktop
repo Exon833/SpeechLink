@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SpeechLink
+Comment=End-to-end encrypted peer-to-peer voice calls
+Exec=speechlink
+Icon=speechlink
+Terminal=false
+Categories=Network;Telephony;AudioVideo;

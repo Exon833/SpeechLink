@@ -1,0 +1,73 @@
+# SpeechLink - end-to-end encrypted peer-to-peer voice calls.
+# Copyright (C) 2026 SpeechLink contributors. Licensed under GPL-3.0-or-later (see LICENSE).
+
+cmake_minimum_required(VERSION 3.20)
+project(SpeechLink VERSION 1.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(SPEECHLINK_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(SPEECHLINK_FUZZ "Build the libFuzzer packet parser harness (needs clang)" OFF)
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium>=1.0.22)
+pkg_check_modules(OPUS REQUIRED IMPORTED_TARGET opus)
+pkg_check_modules(PORTAUDIO REQUIRED IMPORTED_TARGET portaudio-2.0)
+pkg_check_modules(XLIB REQUIRED IMPORTED_TARGET x11)
+find_package(Threads REQUIRED)
+
+# Debugging always stays on: debug symbols, assertions kept (no NDEBUG), all warnings are errors.
+set(SPEECHLINK_COMPILE_FLAGS -O2 -g -UNDEBUG -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror
+    -fstack-protector-strong -fstack-clash-protection -D_GLIBCXX_ASSERTIONS)
+set(SPEECHLINK_LINK_FLAGS -pie -Wl,-z,relro,-z,now,-z,noexecstack)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    list(APPEND SPEECHLINK_COMPILE_FLAGS -fcf-protection)
+endif()
+if(SPEECHLINK_FUZZ)
+    list(APPEND SPEECHLINK_COMPILE_FLAGS -fsanitize=fuzzer-no-link)  # coverage feedback from the library too
+endif()
+if(SPEECHLINK_SANITIZE OR SPEECHLINK_FUZZ)
+    list(APPEND SPEECHLINK_COMPILE_FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer)
+    list(APPEND SPEECHLINK_LINK_FLAGS -fsanitize=address,undefined)
+else()
+    list(APPEND SPEECHLINK_COMPILE_FLAGS -D_FORTIFY_SOURCE=3) # conflicts with ASan, so only without it
+endif()
+
+# Everything except the window and main(), so the self-test and fuzzer can link it.
+add_library(speechlink_core STATIC
+    Functions/DebugLog.cpp
+    Functions/SecureMemory.cpp
+    Functions/CallWorker.cpp
+    Crypto/PasswordHandshake.cpp
+    Crypto/SecureChannel.cpp
+    Network/UdpSocket.cpp
+    Network/CallSession.cpp
+    Audio/AudioDevice.cpp
+    Audio/VoiceCodec.cpp)
+target_include_directories(speechlink_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(speechlink_core PUBLIC ${SPEECHLINK_COMPILE_FLAGS})
+target_link_options(speechlink_core PUBLIC ${SPEECHLINK_LINK_FLAGS})
+target_link_libraries(speechlink_core PUBLIC
+    PkgConfig::SODIUM PkgConfig::OPUS PkgConfig::PORTAUDIO Threads::Threads)
+
+add_executable(speechlink Main/Main.cpp UI/Window.cpp UI/Widgets.cpp)
+target_link_libraries(speechlink PRIVATE speechlink_core PkgConfig::XLIB)
+install(TARGETS speechlink RUNTIME DESTINATION bin)
+
+enable_testing()
+add_executable(speechlink_selftest Tests/SelfTest.cpp)
+target_link_libraries(speechlink_selftest PRIVATE speechlink_core)
+add_test(NAME selftest COMMAND speechlink_selftest)
+set_tests_properties(selftest PROPERTIES ENVIRONMENT
+    "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/Tests/LeakSanitizerSuppressions.txt")
+
+if(SPEECHLINK_FUZZ)
+    add_executable(speechlink_fuzz Tests/FuzzPacketParser.cpp)
+    target_compile_options(speechlink_fuzz PRIVATE -fsanitize=fuzzer)
+    target_link_options(speechlink_fuzz PRIVATE -fsanitize=fuzzer)
+    target_link_libraries(speechlink_fuzz PRIVATE speechlink_core)
+endif()
