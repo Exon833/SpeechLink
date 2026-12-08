@@ -8,11 +8,15 @@
 //                       and this person's own mix -> speaker
 //   handshake thread  - (host only, inside CallSession) answers join requests
 //   recording threads - one per extra microphone that a listener chose (only with consent)
+//   video thread      - camera -> preview and (only while an allowed viewer watches) VP8 -> paced packets;
+//                       decodes the camera this person watches
+//   camera thread     - reads the camera, only while "Camera on" is ticked
 // The window thread only calls the public functions below. None of them block for long and none
 // touch key material, so the window stays responsive whatever the network or audio devices do.
 #pragma once
 
 #include "Audio/MicrophoneSources.hpp"
+#include "Video/CameraCapture.hpp"
 #include "Functions/SecureMemory.hpp"
 #include "Network/CallSession.hpp"
 
@@ -36,6 +40,21 @@ struct CallStatusSnapshot {
     int failedJoinAttempts = 0;
     bool joinsPaused = false;  // host: too many failed joins in the last hour
     std::vector<std::string> microphonesOthersHear;  // which of my microphones someone chose right now
+    // Camera:
+    std::shared_ptr<const RgbImage> ownCameraPreview;  // what my camera sees (only while it is on)
+    std::shared_ptr<const RgbImage> watchedCamera;     // the newest picture of the camera I watch
+    std::string cameraMessage;                         // e.g. a camera problem
+    int myCameraWatchers = 0;                          // allowed people watching me right now
+    int knownVideoKeys = 0;                            // other people's stream keys I hold (self-test)
+};
+
+// The camera settings chosen in the window.
+struct CameraSettings {
+    bool cameraOn = false;
+    std::string devicePath;
+    VideoQuality quality;
+    std::vector<ParticipantReference> allowedViewers;  // exact people ticked "May see my camera"
+    bool operator==(const CameraSettings&) const = default;
 };
 
 class CallWorker {
@@ -56,13 +75,20 @@ public:
     CallStatusSnapshot snapshot();
     // Self-test only: use this list instead of asking the sound server.
     void setMicrophoneSourcesForTest(std::vector<MicrophoneSource> sources);
+    // Camera: settings from the window (take effect within a frame) and which camera to watch.
+    void setCameraSettings(const CameraSettings& settings);
+    void watchCamera(std::uint8_t ownerParticipantId);  // noCameraWatched = stop watching
+    // Self-test only: a moving test picture instead of a real camera.
+    void useTestCameraForTest() { testCamera = true; }
 
 private:
     void launch(bool hosting, const std::string& hostName, std::uint16_t port, SecureBuffer password, const std::string& name);
     void runSession(bool hosting, std::string hostName, std::uint16_t port, SecureBuffer password);
     std::string runCall(bool hosting, const std::string& hostName, std::uint16_t port, SecureBuffer password,
-                        std::unique_ptr<CallSession>& session, std::thread& audioThread);
+                        std::unique_ptr<CallSession>& session, std::thread& audioThread, std::thread& videoThread);
     void synchronizeSharing(CallSession& session);
+    void synchronizeCamera(CallSession& session);
+    void runVideoLoop(CallSession& session);
     void runAudioLoop(CallSession& session);
     void mixAndSendOneFrame(CallSession& session, const VoiceFrame& microphone,
                             const std::array<std::unique_ptr<VoiceFrame>, maximumSharedMicrophones>& extraMicrophones,
@@ -78,6 +104,13 @@ private:
     std::atomic<float> microphoneLevel = 0.0f;
     std::mutex statusMutex;
     CallStatusSnapshot status;  // guarded by statusMutex
+
+    std::mutex cameraMutex;  // guards the three members below
+    CameraSettings cameraSettings;
+    std::uint8_t watchRequest = noCameraWatched;
+    bool watchRequestPending = false;
+    CameraSettings appliedCameraSettings;  // session thread only
+    std::atomic<bool> testCamera = false;
 
     std::mutex sharingMutex;  // guards the members below
     std::string localName;

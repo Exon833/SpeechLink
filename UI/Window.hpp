@@ -10,6 +10,8 @@
 #include <memory>
 #include <string_view>
 
+struct RgbImage;
+
 struct ScreenRectangle {
     int x = 0, y = 0, width = 0, height = 0;
     bool contains(int pointX, int pointY) const {
@@ -54,6 +56,8 @@ public:
     void fillEllipse(const ScreenRectangle& area, UiColor color);  // the ellipse inside the area
     void outlineEllipse(const ScreenRectangle& area, UiColor color);
     void drawText(int x, int baselineY, std::string_view text, UiColor color);
+    // Draws a picture scaled to fit the area, keeping its proportions (bars fill the rest).
+    void drawImage(const ScreenRectangle& area, const RgbImage& image);
     int textWidth(std::string_view text) const;
     int fontAscent() const;
     int lineHeight() const;

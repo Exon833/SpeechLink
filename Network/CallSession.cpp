@@ -151,6 +151,13 @@ void CallSession::processIncomingPackets(int timeoutMilliseconds) {
 }
 
 bool CallSession::acceptEncryptedPacket(ConnectedPeer& peer, std::span<const unsigned char> packet) {
+    if (!packet.empty() && packet[0] == PacketType::EncryptedVideo) {
+        VideoPlaintext video{};
+        if (!peer.channel->openVideoPacket(packet, video)) return false;
+        peer.lastAuthenticPacketTime = Clock::now();
+        handleVideoPacketLocked(peer, video);
+        return true;
+    }
     ChannelPlaintext plaintext{};
     if (!peer.channel->openPacket(packet, plaintext)) return false;
     handleDecryptedMessage(peer, plaintext);
@@ -229,13 +236,22 @@ std::string CallSession::endReason() {
 
 void CallSession::handleHostPacket(std::span<const unsigned char> packet, const PeerAddress& sender) {
     {
-        std::lock_guard lock(peersMutex);
-        for (auto& peer : peers) {
-            if (peer->address == sender) {
-                if (!packet.empty() && packet[0] == PacketType::EncryptedData) acceptEncryptedPacket(*peer, packet);
-                return;  // repeated ClientHello/ClientConfirm from a connected peer: ignore
+        std::vector<std::pair<VideoPacket, PeerAddress>> toForward;
+        bool fromConnectedPeer = false;
+        {
+            std::lock_guard lock(peersMutex);
+            for (auto& peer : peers) {
+                if (!(peer->address == sender)) continue;
+                fromConnectedPeer = true;  // a repeated ClientHello/ClientConfirm from a connected peer is ignored
+                if (!packet.empty() && (packet[0] == PacketType::EncryptedData || packet[0] == PacketType::EncryptedVideo)) {
+                    acceptEncryptedPacket(*peer, packet);
+                }
+                break;
             }
+            toForward.swap(forwardedVideoPackets);
         }
+        for (const auto& [videoPacket, address] : toForward) sendPacket(videoPacket, address);
+        if (fromConnectedPeer) return;
     }
     for (std::size_t index = 0; index < pendingHandshakes.size(); ++index) {
         PendingHandshake& pending = pendingHandshakes[index];

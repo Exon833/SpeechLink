@@ -7,6 +7,7 @@
 
 #include "Functions/DebugLog.hpp"
 #include "UI/FontRenderer.hpp"
+#include "Video/VideoCodec.hpp"
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -310,6 +311,25 @@ void AppWindow::drawText(int x, int baselineY, std::string_view text, UiColor co
             }
         }
         penX += xlib->font->advanceFor(codePoint);
+    }
+}
+
+void AppWindow::drawImage(const ScreenRectangle& area, const RgbImage& image) {
+    if (image.width <= 0 || image.height <= 0 || area.width <= 0 || area.height <= 0 ||
+        image.pixels.size() < static_cast<std::size_t>(image.width) * static_cast<std::size_t>(image.height)) {
+        return;
+    }
+    // Largest size that fits, centred; each window pixel takes the nearest picture pixel.
+    const double scale = std::min(static_cast<double>(area.width) / image.width, static_cast<double>(area.height) / image.height);
+    const int shownWidth = std::max(1, static_cast<int>(image.width * scale)), shownHeight = std::max(1, static_cast<int>(image.height * scale));
+    const int left = area.x + (area.width - shownWidth) / 2, top = area.y + (area.height - shownHeight) / 2;
+    for (int y = std::max(0, top); y < std::min(top + shownHeight, xlib->height); ++y) {
+        const int sourceY = (y - top) * image.height / shownHeight;
+        for (int x = std::max(0, left); x < std::min(left + shownWidth, xlib->width); ++x) {
+            const int sourceX = (x - left) * image.width / shownWidth;
+            xlib->pixels[static_cast<std::size_t>(y) * static_cast<std::size_t>(xlib->width) + static_cast<std::size_t>(x)] =
+                image.pixels[static_cast<std::size_t>(sourceY) * static_cast<std::size_t>(image.width) + static_cast<std::size_t>(sourceX)];
+        }
     }
 }
 

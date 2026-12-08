@@ -85,6 +85,48 @@ other person's devices just for themselves; consent is one checkbox, off by defa
 - [x] Tests: font loads, exact advance, smooth edges, composite accents, missing-character box, UTF-8 decoding,
       200 randomly damaged fonts without a crash; fuzzer gained a font-patching mode
 
+## 2026-12-08: release v1.1.0
+
+- [x] Built the AppImage locally on Arch (user's choice; needs glibc 2.43+), runtime checksum re-verified,
+      self-test passed during the build, smoke-tested (window, embedded font, bundled libs, OFL.txt included)
+- [x] Published https://github.com/Exon833/SpeechLink/releases/tag/v1.1.0 (tag on df53ae1) with
+      SpeechLink-x86_64.AppImage and SHA256SUMS; GitHub's asset digest matches the tested file
+
+## 2026-12-08: camera
+
+**Request:** let users open their camera. Decisions with the user: only people the owner picks may watch;
+one camera watched at a time; the sender chooses resolution and frame rate; wider window with a video panel.
+
+- [x] Video/CameraCapture: V4L2 mmap streaming, YUYV, opened only while "Camera on" and in a call
+- [x] Video/VideoCodec: VP8 real-time (CBR, no look-ahead, error resilient, key frame every 3 s)
+- [x] Network/VideoTransport: fixed 1024-byte video packets, constant-rate pacer with padding, strict reassembly,
+      no decoding after a loss until a key frame (key frames requested, at most once a second)
+- [x] SecureChannel: second fixed packet size (0x11) sharing the counter, ratchet and replay window
+- [x] Network/CallSessionVideo: per-person permissions tied to (id, join generation); host forwards only to allowed
+      watching viewers; owner sends only while VideoDemand > 0; per-sender video rate limit
+- [x] UI: 980 px window with camera panel; "May see my camera" and "Watch camera" per participant
+- [x] Tests: transport, pacer, codec, camera listing, end to end (no permission → nothing; allowed → picture; revoke)
+- [x] Security review (no way found for an unpicked person to watch); all findings fixed: window keeps exact people
+      (id + join generation) instead of ids; VP8 picture size checked before decoding (max 1920); host forwards
+      after releasing the lock; reassembler resynchronizes on big frame-number jumps; revoke sent twice; 16-bit
+      join generations; camera buffer and odd-width bounds; no key frame requests for unauthorized watching
+- [x] 119 self-test checks pass (twice); ASan/UBSan/LSan clean; fuzzing incl. a video mode (1487 edges) clean
+
+## 2026-12-08: video hidden from the host
+
+**Request:** even the host must not be able to see relayed video.
+- [x] Crypto/VideoEndToEnd: per-call X25519 key pairs, owner/viewer pair keys, random stream key per owner
+      (XChaCha20-Poly1305 per frame, metadata authenticated), wrapped per allowed viewer; new key on every
+      permission change; 6-character video code from both public keys to detect a host in the middle
+- [x] Keys travel in Profile/RosterEntry; StreamKey messages relayed by the host, which cannot open them
+- [x] UI: video code per person and an accurate note; README updated
+- [x] Crypto review: passive host confirmed unable to see video; active-host detection hardened: 100-bit
+      (20-character) code instead of 30 bits (birthday search by the host), public keys pinned on first sight
+      (change = distrusted, new stream key, red warning), wraps bound to owner/viewer/direction, 32-bit key
+      epochs that only grow (replays ignored), frames must move forward
+- [x] Tests: key agreement, code equality and MITM change, wrapping, tampering; three-person call where the
+      host relays Ana's video to Bo but holds no key and shows nothing; ASan/UBSan/LSan clean
+
 **Next**
 - [ ] Portable AppImage: built on Arch it needs glibc 2.43+. Build it on an older distribution in GitHub
       Actions (libsodium 1.0.22 from source there, as distributions ship older versions)

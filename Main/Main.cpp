@@ -18,10 +18,15 @@
 
 namespace {
 
-constexpr int windowWidth = 520;
+constexpr int controlsWidth = 520;  // the left column: call setup and participants
+constexpr int windowWidth = 980;    // plus the camera panel on the right
 constexpr int windowHeight = 780;
 constexpr int margin = 20;
-constexpr int contentWidth = windowWidth - 2 * margin;
+constexpr int contentWidth = controlsWidth - 2 * margin;
+constexpr int cameraPanelX = controlsWidth + margin;
+constexpr int cameraPanelWidth = windowWidth - cameraPanelX - margin;
+constexpr int participantRowHeight = 98;
+constexpr int participantRowStep = 104;
 constexpr char defaultPort[] = "47800";
 
 enum FieldId { HostAddressField = 1, PortField = 2, NameField = 3, PasswordField = 4 };
@@ -32,6 +37,13 @@ struct ScreenState {
     bool allowMicrophoneChoice = false;  // consent, off by default
     int focusedFieldId = NameField;
     std::size_t participantScrollOffset = 0;  // first participant row shown, changed with the mouse wheel
+    // Camera settings (sent to the call worker every frame).
+    bool cameraOn = false;
+    std::vector<CameraDevice> cameras = listCameras();
+    std::size_t cameraIndex = 0;
+    std::size_t resolutionIndex = 0;   // 320x240
+    std::size_t frameRateIndex = 1;    // 15 frames/s
+    std::vector<ParticipantReference> allowedViewers;  // exact people (id + join generation), never bare ids
     std::string formError;  // shown instead of the call status when the form is filled in wrong
     TextFieldText hostAddress;
     TextFieldText port{defaultPort};
@@ -94,9 +106,10 @@ std::uint8_t nextMicrophoneChoice(const ParticipantInfo& participant) {
     return next < participant.microphones.size() ? static_cast<std::uint8_t>(next) : defaultMicrophoneChoice;
 }
 
-void drawParticipantRow(UiFrame& frame, int y, const ParticipantInfo& participant, CallWorker& worker) {
+void drawParticipantRow(UiFrame& frame, int y, const ParticipantInfo& participant, CallWorker& worker, ScreenState& state,
+                        const std::vector<ParticipantInfo>& everyone) {
     AppWindow& window = frame.window;
-    window.fillRectangle({margin, y, contentWidth, 52}, UiColor::Panel);
+    window.fillRectangle({margin, y, contentWidth, participantRowHeight}, UiColor::Panel);
     window.drawText(margin + 8, y + 18, fitText(window, participant.name, 150), UiColor::Text);
     window.drawText(margin + 165, y + 18, fitText(window, participant.detail, contentWidth - 175), UiColor::DimText);
     if (!participant.checkCode.empty()) {
@@ -107,14 +120,103 @@ void drawParticipantRow(UiFrame& frame, int y, const ParticipantInfo& participan
     const ScreenRectangle chooser{margin + 265, y + 26, contentWidth - 273, 22};  // right of the meter, 10 px gap
     if (!participant.allowsMicrophoneChoice || participant.microphones.empty()) {
         window.drawText(chooser.x + 6, y + 40, "Default microphone only", UiColor::DimText);
-        return;
+    } else {
+        const std::string current = participant.chosenMicrophone < participant.microphones.size()
+                                        ? participant.microphones[participant.chosenMicrophone]
+                                        : std::string("default microphone");
+        if (drawButton(frame, chooser, "Hear: " + current, true, UiColor::Field)) {
+            worker.chooseMicrophone(participant.participantId, nextMicrophoneChoice(participant));
+        }
     }
-    const std::string current = participant.chosenMicrophone < participant.microphones.size()
-                                    ? participant.microphones[participant.chosenMicrophone]
-                                    : std::string("default microphone");
-    if (drawButton(frame, chooser, "Hear: " + current, true, UiColor::Field)) {
-        worker.chooseMicrophone(participant.participantId, nextMicrophoneChoice(participant));
+    // Camera: who may see mine (rebuilt from the exact people in the call, never from stale ids) ...
+    if (drawCheckbox(frame, {margin + 8, y + 52, 200, 20}, "May see my camera", participant.mayWatchMyCamera, true)) {
+        state.allowedViewers.clear();
+        for (const ParticipantInfo& other : everyone) {
+            const bool allowed = other.participantId == participant.participantId ? !participant.mayWatchMyCamera : other.mayWatchMyCamera;
+            if (allowed) state.allowedViewers.push_back({other.participantId, other.joinGeneration});
+        }
     }
+    // End-to-end video check: the same 20 characters on both screens means nobody is in the middle.
+    if (participant.videoKeyChanged) {
+        window.drawText(margin + 8, y + 88, "Video key changed: do not trust (possible attack)", UiColor::DangerText);
+    } else if (!participant.videoCode.empty()) {
+        window.drawText(margin + 8, y + 88, "video code", UiColor::DimText);
+        window.drawText(margin + 100, y + 88, participant.videoCode, UiColor::Positive);
+    }
+    // ... and whose camera I watch.
+    const ScreenRectangle watchButton{margin + contentWidth - 150, y + 52, 142, 20};
+    if (participant.cameraAvailable || participant.watchingThem) {
+        if (drawButton(frame, watchButton, participant.watchingThem ? "Stop watching" : "Watch camera", true,
+                       participant.watchingThem ? UiColor::Danger : UiColor::Accent)) {
+            worker.watchCamera(participant.watchingThem ? noCameraWatched : participant.participantId);
+        }
+    } else {
+        window.drawText(watchButton.x + 4, y + 66, "No camera for you", UiColor::DimText);
+    }
+}
+
+// The right column: the camera being watched, the own camera and its settings.
+void drawCameraPanel(UiFrame& frame, ScreenState& state, const CallStatusSnapshot& status) {
+    AppWindow& window = frame.window;
+    const int x = cameraPanelX;
+    window.drawText(x, 34, "Camera", UiColor::Text);
+    const ScreenRectangle watchedArea{x, 56, cameraPanelWidth, cameraPanelWidth * 3 / 4};
+    window.fillRectangle(watchedArea, UiColor::Field);
+    window.outlineRectangle(watchedArea, UiColor::Border);
+    std::string watchedName;
+    for (const ParticipantInfo& participant : status.participants) {
+        if (participant.watchingThem) watchedName = participant.name;
+    }
+    if (status.watchedCamera) {
+        window.drawImage({watchedArea.x + 1, watchedArea.y + 1, watchedArea.width - 2, watchedArea.height - 2}, *status.watchedCamera);
+    } else {
+        drawWrappedText(window, watchedArea.x + 16, watchedArea.y + watchedArea.height / 2 - 20, watchedArea.width - 32,
+                        watchedName.empty() ? "Not watching anyone. Press \"Watch camera\" next to a person who shares their camera with you."
+                                            : "Waiting for " + watchedName + "'s camera...",
+                        UiColor::DimText);
+    }
+    int y = watchedArea.y + watchedArea.height + 8;
+    if (!watchedName.empty()) window.drawText(x, y + window.fontAscent(), fitText(window, "Watching: " + watchedName, cameraPanelWidth), UiColor::Text);
+    y += 28;
+
+    const ScreenRectangle previewArea{x, y, 200, 150};
+    window.fillRectangle(previewArea, UiColor::Field);
+    window.outlineRectangle(previewArea, state.cameraOn ? UiColor::Danger : UiColor::Border);
+    if (status.ownCameraPreview) {
+        window.drawImage({previewArea.x + 1, previewArea.y + 1, previewArea.width - 2, previewArea.height - 2}, *status.ownCameraPreview);
+    } else {
+        const bool inCall = status.phase == CallPhase::InCall;
+        window.drawText(previewArea.x + 12, previewArea.y + 80,
+                        !state.cameraOn ? "Your camera is off" : inCall ? "Starting camera..." : "Starts in a call", UiColor::DimText);
+    }
+    const int controlsX = x + 215, settingsWidth = cameraPanelWidth - 215;
+    if (drawCheckbox(frame, {controlsX, y, settingsWidth, 22}, "Camera on", state.cameraOn, true)) state.cameraOn = !state.cameraOn;
+    const std::string cameraName = state.cameras.empty() ? std::string("none found") : state.cameras[state.cameraIndex % state.cameras.size()].name;
+    if (drawButton(frame, {controlsX, y + 30, settingsWidth, 24}, "Camera: " + cameraName, true, UiColor::Field)) {
+        state.cameras = listCameras();  // also picks up a camera plugged in since
+        state.cameraIndex = state.cameras.empty() ? 0 : (state.cameraIndex + 1) % state.cameras.size();
+    }
+    const auto& resolution = videoResolutionChoices[state.resolutionIndex];
+    if (drawButton(frame, {controlsX, y + 60, settingsWidth, 24}, std::format("Size: {}x{}", resolution[0], resolution[1]), true, UiColor::Field)) {
+        state.resolutionIndex = (state.resolutionIndex + 1) % videoResolutionChoices.size();
+    }
+    if (drawButton(frame, {controlsX, y + 90, settingsWidth, 24}, std::format("Rate: {} frames/s", videoFrameRateChoices[state.frameRateIndex]),
+                   true, UiColor::Field)) {
+        state.frameRateIndex = (state.frameRateIndex + 1) % videoFrameRateChoices.size();
+    }
+    const std::string cameraState = !status.cameraMessage.empty() ? status.cameraMessage
+                                    : !state.cameraOn             ? std::string("Off.")
+                                    : status.phase != CallPhase::InCall ? std::string("The camera starts when you are in a call.")
+                                    : status.myCameraWatchers > 0 ? std::format("ON: watched by {} person(s).", status.myCameraWatchers)
+                                                                  : std::string("ON: nobody is watching.");
+    drawWrappedText(window, controlsX, y + 122, settingsWidth, cameraState,
+                    !status.cameraMessage.empty() ? UiColor::DangerText : state.cameraOn ? UiColor::Positive : UiColor::DimText);
+    y += 166;
+    drawWrappedText(window, x, y, cameraPanelWidth,
+                    "Only people you tick \"May see my camera\" can watch it, and only while it is on. Video is encrypted "
+                    "between the two of you: the host relays it but cannot see it. To rule out a host in the middle, "
+                    "compare the green video code with that person, ideally in person or over another channel.",
+                    UiColor::DimText);
 }
 
 void drawScreen(AppWindow& window, const UserInput& input, ScreenState& state, CallWorker& worker) {
@@ -207,7 +309,9 @@ void drawScreen(AppWindow& window, const UserInput& input, ScreenState& state, C
         // scroll hint and the mouse wheel moves through the list, so every person can be reached.
         const int listBottom = windowHeight - 30;
         const std::size_t total = status.participants.size();
-        const auto rowsFitting = [&](int bottom) { return static_cast<std::size_t>(std::max(0, (bottom - y + 6) / 58)); };
+        const auto rowsFitting = [&](int bottom) {
+            return static_cast<std::size_t>(std::max(0, (bottom - y + participantRowStep - participantRowHeight) / participantRowStep));
+        };
         const std::size_t visibleRows = total <= rowsFitting(listBottom)
                                             ? total
                                             : std::max<std::size_t>(1, rowsFitting(listBottom - window.lineHeight()));
@@ -215,8 +319,8 @@ void drawScreen(AppWindow& window, const UserInput& input, ScreenState& state, C
         const long requestedOffset = static_cast<long>(state.participantScrollOffset) + input.scrollSteps;
         state.participantScrollOffset = static_cast<std::size_t>(std::clamp<long>(requestedOffset, 0, static_cast<long>(largestOffset)));
         for (std::size_t row = 0; row < visibleRows && state.participantScrollOffset + row < total; ++row) {
-            drawParticipantRow(frame, y, status.participants[state.participantScrollOffset + row], worker);
-            y += 58;
+            drawParticipantRow(frame, y, status.participants[state.participantScrollOffset + row], worker, state, status.participants);
+            y += participantRowStep;
         }
         if (visibleRows < total) {
             const std::size_t below = total - state.participantScrollOffset - std::min(visibleRows, total - state.participantScrollOffset);
@@ -225,6 +329,16 @@ void drawScreen(AppWindow& window, const UserInput& input, ScreenState& state, C
                             UiColor::DimText);
         }
     }
+    window.fillRectangle({controlsWidth, 20, 1, windowHeight - 40}, UiColor::Border);  // divides the two columns
+    drawCameraPanel(frame, state, status);
+    // The window's camera choices go to the call worker every frame (cheap, and always current).
+    CameraSettings settings;
+    settings.cameraOn = state.cameraOn;
+    settings.devicePath = state.cameras.empty() ? std::string() : state.cameras[state.cameraIndex % state.cameras.size()].devicePath;
+    settings.quality = {videoResolutionChoices[state.resolutionIndex][0], videoResolutionChoices[state.resolutionIndex][1],
+                        videoFrameRateChoices[state.frameRateIndex]};
+    settings.allowedViewers = state.allowedViewers;
+    worker.setCameraSettings(settings);
     window.drawText(margin, windowHeight - 12, "Free software, GNU GPL v3 or later", UiColor::DimText);
     window.endFrame();
 }

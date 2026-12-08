@@ -142,6 +142,10 @@ void CallWorker::setStatus(CallPhase phase, const std::string& message) {
     if (phase != CallPhase::InCall) {
         status.participants.clear();
         status.microphonesOthersHear.clear();
+        status.ownCameraPreview.reset();
+        status.watchedCamera.reset();
+        status.cameraMessage.clear();
+        status.myCameraWatchers = 0;
     }
     if (phase == CallPhase::Idle) {
         status.failedJoinAttempts = 0;
@@ -152,15 +156,17 @@ void CallWorker::setStatus(CallPhase phase, const std::string& message) {
 void CallWorker::runSession(bool hosting, std::string hostName, std::uint16_t port, SecureBuffer password) {
     std::unique_ptr<CallSession> session;
     std::thread audioThread;
+    std::thread videoThread;
     std::string endMessage;
     try {
-        endMessage = runCall(hosting, hostName, port, std::move(password), session, audioThread);
+        endMessage = runCall(hosting, hostName, port, std::move(password), session, audioThread, videoThread);
     } catch (const std::exception& error) {
         logError("The call stopped because of an internal error: {}", error.what());
         endMessage = std::format("The call stopped because of an internal error: {}", error.what());
     }
-    stopRequested = true;  // also stops the audio thread when the call ended by itself
+    stopRequested = true;  // also stops the audio and video threads when the call ended by itself
     if (audioThread.joinable()) audioThread.join();
+    if (videoThread.joinable()) videoThread.join();
     if (session) session->sendHangUpToEveryone();
     session.reset();  // stops the handshake thread and closes the socket
     if (pendingMicrophoneListing.valid()) pendingMicrophoneListing.wait();
@@ -172,7 +178,7 @@ void CallWorker::runSession(bool hosting, std::string hostName, std::uint16_t po
 }
 
 std::string CallWorker::runCall(bool hosting, const std::string& hostName, std::uint16_t port, SecureBuffer password,
-                                std::unique_ptr<CallSession>& session, std::thread& audioThread) {
+                                std::unique_ptr<CallSession>& session, std::thread& audioThread, std::thread& videoThread) {
     {
         std::lock_guard lock(statusMutex);
         status.hosting = hosting;
@@ -186,14 +192,18 @@ std::string CallWorker::runCall(bool hosting, const std::string& hostName, std::
         if (std::string failure = session->performJoinHandshake(stopRequested); !failure.empty()) return failure;
     }
     synchronizeSharing(*session);
+    appliedCameraSettings = CameraSettings{};  // a new call starts with the camera off on its side
+    synchronizeCamera(*session);
     // Set before the audio thread starts, so an audio error message from it is not overwritten.
     setStatus(CallPhase::InCall, hosting ? std::format("Hosting on port {}. Waiting for people to join.", port)
                                          : "Connected. Compare the check code with the host by voice.");
     audioThread = std::thread(&CallWorker::runAudioLoop, this, std::ref(*session));
+    videoThread = std::thread(&CallWorker::runVideoLoop, this, std::ref(*session));
     while (!stopRequested) {
         session->processIncomingPackets(20);
         if (std::string reason = session->endReason(); !reason.empty()) return reason;
         synchronizeSharing(*session);
+        synchronizeCamera(*session);
         // Gathered before statusMutex, so the two locks are never held together.
         std::vector<ParticipantInfo> participants = session->participantList();
         const std::uint8_t wanted = session->microphonesWantedFromMe();
@@ -209,6 +219,7 @@ std::string CallWorker::runCall(bool hosting, const std::string& hostName, std::
         status.microphonesOthersHear = std::move(heardMicrophones);
         status.failedJoinAttempts = session->failedJoinAttemptCount();
         status.joinsPaused = session->joinsArePaused();
+        status.knownVideoKeys = session->knownStreamKeyCount();
     }
     return "Call ended.";
 }

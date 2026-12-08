@@ -6,6 +6,8 @@
 #include "Crypto/SecureChannel.hpp"
 #include "Network/CallMessages.hpp"
 #include "UI/FontRenderer.hpp"
+#include "Network/VideoTransport.hpp"
+#include "Video/VideoCodec.hpp"
 
 #include <vector>
 
@@ -21,6 +23,21 @@ extern "C" int LLVMFuzzerTestOneInput(const unsigned char* data, std::size_t siz
     (void)initialized;
 
     const std::span<const unsigned char> packet(data, size);
+    if (size >= 2 && data[0] == 'V') {
+        // Video mode: the input is cut into video packet plaintexts, reassembled, and anything complete is decoded.
+        static VideoReassembler reassembler;
+        static VideoDecoder decoder;
+        for (std::size_t position = 1; position < size; position += videoPlaintextBytes) {
+            VideoPlaintext plaintext{};
+            std::copy_n(data + position, std::min(videoPlaintextBytes, size - position), plaintext.begin());
+            if (auto frame = reassembler.addFragment(plaintext)) {
+                RgbImage picture;
+                (void)decoder.decode(frame->encoded, picture);
+            }
+            (void)reassembler.takeLossNotice();
+        }
+        return 0;
+    }
     if (size >= 6 && data[0] == 'F') {
         // Font mode: patch the bundled font at fuzzer-chosen places, then load it and draw a few characters.
         std::vector<unsigned char> font(embeddedFontData, embeddedFontData + embeddedFontSize);

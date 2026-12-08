@@ -4,6 +4,7 @@
 #include <cassert>
 #include <sodium.h>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -58,25 +59,45 @@ void SecureChannel::setSendingCounterForTest(std::uint64_t counter) {
 }
 
 bool SecureChannel::sealPacket(const ChannelPlaintext& plaintext, ChannelPacket& packetOut) {
+    return sealBytes(PacketType::EncryptedData, plaintext, packetOut);
+}
+
+bool SecureChannel::sealVideoPacket(const VideoPlaintext& plaintext, VideoPacket& packetOut) {
+    return sealBytes(PacketType::EncryptedVideo, plaintext, packetOut);
+}
+
+bool SecureChannel::openPacket(std::span<const unsigned char> packet, ChannelPlaintext& plaintextOut) {
+    return openBytes(packet, PacketType::EncryptedData, plaintextOut);
+}
+
+bool SecureChannel::openVideoPacket(std::span<const unsigned char> packet, VideoPlaintext& plaintextOut) {
+    return openBytes(packet, PacketType::EncryptedVideo, plaintextOut);
+}
+
+// Both packet sizes share one counter, key ratchet and replay window, so nonces never repeat.
+bool SecureChannel::sealBytes(std::uint8_t packetType, std::span<const unsigned char> plaintext,
+                              std::span<unsigned char> packetOut) {
+    assert(packetOut.size() == channelHeaderBytes + plaintext.size() + channelTagBytes);
     if (sendingCounter == UINT64_MAX) return false;
     const std::uint64_t counter = sendingCounter++;
     if (counter / packetsPerKeyEpoch != sendingEpoch) {
         sendingKey = deriveNextEpochKey(sendingKey);  // old key wiped by SecureBuffer
         ++sendingEpoch;
     }
-    packetOut[0] = PacketType::EncryptedData;
+    packetOut[0] = packetType;
     writeCounterBigEndian(counter, packetOut.data() + 1);
     const auto nonce = nonceFromCounter(counter);
     unsigned long long ciphertextLength = 0;
     crypto_aead_chacha20poly1305_ietf_encrypt(packetOut.data() + channelHeaderBytes, &ciphertextLength,
         plaintext.data(), plaintext.size(), packetOut.data(), channelHeaderBytes, nullptr, nonce.data(),
         sendingKey.data());
-    assert(ciphertextLength == channelPlaintextBytes + channelTagBytes);
+    assert(ciphertextLength == plaintext.size() + channelTagBytes);
     return true;
 }
 
-bool SecureChannel::openPacket(std::span<const unsigned char> packet, ChannelPlaintext& plaintextOut) {
-    if (packet.size() != channelPacketBytes || packet[0] != PacketType::EncryptedData) return false;
+bool SecureChannel::openBytes(std::span<const unsigned char> packet, std::uint8_t expectedType,
+                              std::span<unsigned char> plaintextOut) {
+    if (packet.size() != channelHeaderBytes + plaintextOut.size() + channelTagBytes || packet[0] != expectedType) return false;
     const std::uint64_t counter = readCounterBigEndian(packet.data() + 1);
 
     // Replay check first (cheap), but the window is only updated after authentication.
@@ -100,11 +121,11 @@ bool SecureChannel::openPacket(std::span<const unsigned char> packet, ChannelPla
         return false;
     }
 
-    ChannelPlaintext decrypted{};
+    std::vector<unsigned char> decrypted(plaintextOut.size());
     unsigned long long decryptedLength = 0;
     const auto nonce = nonceFromCounter(counter);
     if (crypto_aead_chacha20poly1305_ietf_decrypt(decrypted.data(), &decryptedLength, nullptr,
-            packet.data() + channelHeaderBytes, channelPlaintextBytes + channelTagBytes, packet.data(),
+            packet.data() + channelHeaderBytes, plaintextOut.size() + channelTagBytes, packet.data(),
             channelHeaderBytes, nonce.data(), keyToUse->data()) != 0) {
         return false;
     }
@@ -126,7 +147,7 @@ bool SecureChannel::openPacket(std::span<const unsigned char> packet, ChannelPla
     } else {
         receivedWindowBitmap |= 1ULL << (highestReceivedCounter - counter);
     }
-    plaintextOut = decrypted;
+    std::copy(decrypted.begin(), decrypted.end(), plaintextOut.begin());
     sodium_memzero(decrypted.data(), decrypted.size());
     return true;
 }

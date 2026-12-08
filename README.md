@@ -49,13 +49,38 @@ What the password cannot protect against, by design:
 - An observer of the network traffic can see that an extra microphone stream is being sent (more packets
   per second), but not what is said or which microphone it is.
 
+## Camera
+
+- Tick **Camera on** in the camera panel (right). The camera is opened only while the box is ticked and
+  you are in a call; your own picture shows as a preview, with a red frame while it is on.
+- Next to each person, tick **May see my camera** for the people who may watch you. Nobody else can.
+  These choices are tied to that exact person: someone who joins later with the same number is not allowed.
+- Choose the camera, the picture size (320x240 up to 1280x720) and the frame rate (10 to 30 per second).
+  The bitrate follows from these (about 0.1 bit per pixel per frame, 100 kbit/s to 2.5 Mbit/s).
+- Each person watches one camera at a time with **Watch camera**. Your camera only sends while at least
+  one person you allowed is watching, and the panel shows how many are.
+- Video uses VP8 (libvpx) and travels in fixed-size encrypted packets at a constant rate with padding, so
+  the picture's content and motion do not show in the traffic. An observer can see that video is being
+  sent and roughly at which quality.
+- **Video is encrypted end to end between you and each viewer: the host relays it but cannot see it.**
+  Everyone makes a fresh key pair for the call; your camera is encrypted with a stream key that only the
+  people you allowed receive, each copy locked with a key only the two of you share. When you change who
+  may watch, a new stream key is used, so someone you removed cannot read anything sent afterwards.
+- Each person's row shows a green 20-character **video code**. Compare it with that person, ideally in
+  person or over another channel: if it matches, nobody, not even the host, is in the middle. (A dishonest
+  host could otherwise swap keys during the call setup; the codes would then differ. 100 bits make it
+  impossible for the host to search for two fake keys whose codes happen to match.)
+- Each person's video key is pinned when first seen. If it changes during the call, it is no longer used,
+  a new stream key is made, and the row shows "Video key changed: do not trust".
+- Audio still goes through the host's mix, so the host hears it.
+
 ## Build
 
 Needs a C++20 compiler, CMake 3.20+, and development files for libsodium (1.0.22 or newer),
-Opus, PortAudio, libpulse and libX11. On Arch Linux:
+Opus, PortAudio, libpulse, libvpx and libX11. Cameras are read directly through Video4Linux2. On Arch Linux:
 
 ```bash
-sudo pacman -S --needed base-devel cmake libsodium opus portaudio libx11 libpulse
+sudo pacman -S --needed base-devel cmake libsodium opus portaudio libx11 libpulse libvpx
 ```
 
 ```bash
@@ -97,6 +122,7 @@ On a home network it works as is. If a firewall is active, allow the UDP port on
 |---|---|
 | `Crypto/` | Password handshake (CPace + X-Wing + key schedule) and the encrypted packet channel |
 | `Network/` | UDP socket, the call session (participants, joins, throttling), names and microphone choices |
+| `Video/` | Camera capture (Video4Linux2) and the VP8 video codec (libvpx) |
 | `Audio/` | Microphone/speaker (PortAudio), named microphones (PulseAudio/PipeWire) and the Opus codec |
 | `UI/` | The window and widgets, and a small TrueType renderer for the bundled JetBrains Mono font (`UI/Fonts/`) |
 | `Functions/` | Call threads and mixing, secure memory, debug log |

@@ -50,12 +50,14 @@ void CallSession::setLocalProfile(const std::string& name, bool allowsMicrophone
     if (!isDisplayableText(updated.name) || isReservedName(updated.name)) updated.name.clear();
     updated.allowsMicrophoneChoice = allowsMicrophoneChoice;
     updated.deviceListVersion = deviceListVersion;
+    updated.videoPublicKey = localVideoKeys.publicKey;  // fixed for the call; others need it for end-to-end video
     updated.deviceCount = allowsMicrophoneChoice
         ? static_cast<std::uint8_t>(std::min(deviceDescriptions.size(), maximumSharedMicrophones)) : 0;
 
     std::lock_guard lock(peersMutex);
     const bool changed = updated.name != localProfile.name || updated.allowsMicrophoneChoice != localProfile.allowsMicrophoneChoice ||
-                         updated.deviceListVersion != localProfile.deviceListVersion || updated.deviceCount != localProfile.deviceCount;
+                         updated.deviceListVersion != localProfile.deviceListVersion || updated.deviceCount != localProfile.deviceCount ||
+                         updated.videoPublicKey != localProfile.videoPublicKey;
     if (!changed) return;
     const bool consentOrListChanged = updated.allowsMicrophoneChoice != localProfile.allowsMicrophoneChoice ||
                                       updated.deviceListVersion != localProfile.deviceListVersion;
@@ -132,13 +134,16 @@ void CallSession::announceRosterChangeLocked(std::optional<std::uint8_t> changed
     if (!hosting) return;
     for (auto& recipient : peers) {
         if (changedParticipantId && *changedParticipantId != recipient->participantId) {
+            const ParticipantReference recipientReference{recipient->participantId, recipient->joinGeneration};
             if (*changedParticipantId == hostParticipantId) {
-                pushUrgentLocked(*recipient, encodeControlMessage(RosterEntryMessage{hostParticipantId, 0, localProfile}));
+                pushUrgentLocked(*recipient, encodeControlMessage(RosterEntryMessage{
+                    hostParticipantId, 0, localProfile, mayWatchLocked(recipientReference, hostParticipantId)}));
             } else {
                 for (const auto& changed : peers) {
                     if (changed->participantId != *changedParticipantId) continue;
-                    pushUrgentLocked(*recipient, encodeControlMessage(
-                        RosterEntryMessage{changed->participantId, changed->joinGeneration, changed->profile}));
+                    pushUrgentLocked(*recipient, encodeControlMessage(RosterEntryMessage{
+                        changed->participantId, changed->joinGeneration, changed->profile,
+                        mayWatchLocked(recipientReference, changed->participantId)}));
                 }
             }
         }
@@ -148,7 +153,7 @@ void CallSession::announceRosterChangeLocked(std::optional<std::uint8_t> changed
 
 // ---------------- Consent checks (peersMutex held) ----------------
 
-bool CallSession::isValidChoiceLocked(const ConnectedPeer* listener, std::uint8_t ownerId, std::uint8_t joinGeneration,
+bool CallSession::isValidChoiceLocked(const ConnectedPeer* listener, std::uint8_t ownerId, JoinGeneration joinGeneration,
                                       std::uint8_t version, std::uint8_t deviceIndex) const {
     if (deviceIndex >= maximumSharedMicrophones) return false;
     if (ownerId == hostParticipantId) {
@@ -238,7 +243,8 @@ void CallSession::applyPeerProfileLocked(ConnectedPeer& peer, const ProfileMessa
     }
     const bool changed = profile.name != peer.profile.name || profile.allowsMicrophoneChoice != peer.profile.allowsMicrophoneChoice ||
                          profile.deviceListVersion != peer.profile.deviceListVersion ||
-                         profile.deviceCount != peer.profile.deviceCount;
+                         profile.deviceCount != peer.profile.deviceCount || profile.videoPublicKey != peer.profile.videoPublicKey;
+    noteVideoPublicKeyLocked({peer.participantId, peer.joinGeneration}, profile.videoPublicKey);
     if (profile.name != peer.profile.name) logInfo("{} is called \"{}\"", peer.label, profile.name);
     peer.profile = profile;
     if (changed) announceRosterChangeLocked(peer.participantId);
@@ -268,6 +274,7 @@ void CallSession::handleSharingMessageLocked(ConnectedPeer& peer, const ChannelP
         }
         return;
     }
+    if (handleCameraMessageLocked(peer, *message)) return;
     if (hosting) {
         if (const auto* profile = std::get_if<ProfileMessage>(&*message)) {
             applyPeerProfileLocked(peer, *profile);
@@ -294,8 +301,11 @@ void CallSession::handleSharingMessageLocked(ConnectedPeer& peer, const ChannelP
             known.deviceDescriptions = {};
             localChoices.erase(entry->participantId);
         }
+        if (entry->joinGeneration != known.joinGeneration) receivedStreamKeys.erase(entry->participantId);  // a different person
+        noteVideoPublicKeyLocked({entry->participantId, entry->joinGeneration}, entry->profile.videoPublicKey);
         known.joinGeneration = entry->joinGeneration;
         known.profile = entry->profile;
+        known.cameraAvailableToMe = entry->cameraAvailableToYou;
     } else if (const auto* device = std::get_if<RosterDeviceMessage>(&*message)) {
         const auto known = roster.find(device->participantId);
         if (known != roster.end() && known->second.profile.allowsMicrophoneChoice &&
@@ -337,6 +347,11 @@ void CallSession::refillControlQueueLocked(ConnectedPeer& peer) {
         for (std::uint8_t index = 0; index < localProfile.deviceCount; ++index) {
             queue.push_back(encodeControlMessage(OwnDeviceMessage{localProfile.deviceListVersion, index, localDeviceDescriptions[index]}));
         }
+        queue.push_back(encodeControlMessage(CameraStateMessage{localCameraOn, localCameraViewers}));
+        for (const ParticipantReference& viewer : localCameraViewers) {
+            if (const auto key = wrappedStreamKeyForLocked(viewer)) queue.push_back(encodeControlMessage(*key));
+        }
+        queue.push_back(encodeControlMessage(WatchCameraMessage{localWatching}));
         for (const auto& [ownerId, known] : roster) {
             const auto choice = localChoices.find(ownerId);
             queue.push_back(encodeControlMessage(ChooseMicrophoneMessage{ownerId, known.joinGeneration, known.profile.deviceListVersion,
@@ -345,9 +360,14 @@ void CallSession::refillControlQueueLocked(ConnectedPeer& peer) {
         return;
     }
     // Host: the roster of everyone except this joiner, then the end marker that lets joiners drop people who left.
-    auto addRosterEntry = [&](std::uint8_t id, std::uint8_t joinGeneration, const ProfileMessage& profile,
+    const ParticipantReference recipientReference{peer.participantId, peer.joinGeneration};
+    if (mayWatchLocked(recipientReference, hostParticipantId)) {
+        if (const auto key = wrappedStreamKeyForLocked(recipientReference)) queue.push_back(encodeControlMessage(*key));
+    }
+    queue.push_back(encodeControlMessage(VideoDemandMessage{static_cast<std::uint8_t>(watcherCountLocked(peer.participantId))}));
+    auto addRosterEntry = [&](std::uint8_t id, JoinGeneration joinGeneration, const ProfileMessage& profile,
                               const std::array<std::string, maximumSharedMicrophones>& descriptions) {
-        queue.push_back(encodeControlMessage(RosterEntryMessage{id, joinGeneration, profile}));
+        queue.push_back(encodeControlMessage(RosterEntryMessage{id, joinGeneration, profile, mayWatchLocked(recipientReference, id)}));
         for (std::uint8_t index = 0; profile.allowsMicrophoneChoice && index < profile.deviceCount; ++index) {
             queue.push_back(encodeControlMessage(
                 RosterDeviceMessage{id, OwnDeviceMessage{profile.deviceListVersion, index, descriptions[index]}}));
@@ -371,6 +391,11 @@ void CallSession::appendDueControlPacketsLocked(std::vector<std::pair<ChannelPac
                 pushUrgentLocked(peer, encodeControlMessage(
                     MicrophoneDemandMessage{peer.profile.deviceListVersion, static_cast<std::uint8_t>(demand)}));
                 peer.lastSentDemand = demand;
+            }
+            const int videoDemand = watcherCountLocked(peer.participantId);
+            if (videoDemand != peer.lastSentVideoDemand) {  // start or stop that person's camera stream quickly
+                pushUrgentLocked(peer, encodeControlMessage(VideoDemandMessage{static_cast<std::uint8_t>(videoDemand)}));
+                peer.lastSentVideoDemand = videoDemand;
             }
         }
         // Changes first, but never more than 3 in a row, so the full-state cycle (names, lists) always progresses.
@@ -401,6 +426,14 @@ std::vector<ParticipantInfo> CallSession::participantList() {
             info.allowsMicrophoneChoice = peer->profile.allowsMicrophoneChoice;
             info.microphones = sharedDescriptions(peer->profile, peer->deviceDescriptions);
             info.chosenMicrophone = effectiveChoiceLocked(nullptr, peer->participantId);
+            info.joinGeneration = peer->joinGeneration;
+            const auto pinned = videoPublicKeyOfLocked({peer->participantId, peer->joinGeneration});
+            info.videoCode = pinned ? videoVerificationCode(localVideoKeys.publicKey, *pinned) : std::string();
+            info.videoKeyChanged = !pinned && pinnedVideoKeys.contains({peer->participantId, peer->joinGeneration});
+            const ParticipantReference reference{peer->participantId, peer->joinGeneration};
+            info.cameraAvailable = mayWatchLocked({hostParticipantId, 0}, peer->participantId);
+            info.mayWatchMyCamera = std::find(localCameraViewers.begin(), localCameraViewers.end(), reference) != localCameraViewers.end();
+            info.watchingThem = localWatching == reference;
             list.push_back(std::move(info));
         }
         return list;
@@ -415,6 +448,14 @@ std::vector<ParticipantInfo> CallSession::participantList() {
         info.microphones = sharedDescriptions(known.profile, known.deviceDescriptions);
         const auto choice = localChoices.find(id);
         info.chosenMicrophone = choice != localChoices.end() ? choice->second : defaultMicrophoneChoice;
+        const ParticipantReference reference{id, known.joinGeneration};
+        info.joinGeneration = known.joinGeneration;
+        const auto pinned = videoPublicKeyOfLocked({id, known.joinGeneration});
+        info.videoCode = pinned ? videoVerificationCode(localVideoKeys.publicKey, *pinned) : std::string();
+        info.videoKeyChanged = !pinned && pinnedVideoKeys.contains({id, known.joinGeneration});
+        info.cameraAvailable = known.cameraAvailableToMe;
+        info.mayWatchMyCamera = std::find(localCameraViewers.begin(), localCameraViewers.end(), reference) != localCameraViewers.end();
+        info.watchingThem = localWatching == reference;
         list.push_back(std::move(info));
     }
     if (roster.empty() && !peers.empty()) {  // before the first roster arrives, still show the host link

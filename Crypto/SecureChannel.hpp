@@ -1,7 +1,7 @@
 // SpeechLink - encrypted audio packets. SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Wire format of every packet after the handshake (all the same size, so an observer
-// cannot tell speech, silence, mute, keepalive or hang-up apart):
+// cannot tell speech, silence, mute, keepalive or hang-up apart; video has its own fixed size):
 //
 //   [1 byte type = 0x10][8 byte counter, big endian][ciphertext of 96 bytes][16 byte tag]
 //
@@ -26,6 +26,7 @@ constexpr std::uint8_t ServerHello = 0x02;
 constexpr std::uint8_t ClientConfirm = 0x03;
 constexpr std::uint8_t CookieReply = 0x04;
 constexpr std::uint8_t EncryptedData = 0x10;
+constexpr std::uint8_t EncryptedVideo = 0x11;
 }  // namespace PacketType
 
 constexpr std::size_t channelKeyBytes = 32;
@@ -39,6 +40,12 @@ constexpr std::uint64_t previousKeyGracePackets = 256;  // ~5 s of late packets,
 using ChannelPlaintext = std::array<unsigned char, channelPlaintextBytes>;
 using ChannelPacket = std::array<unsigned char, channelPacketBytes>;
 
+// Video uses a second fixed size (1024 bytes inside, 1049 on the wire: below the 1232-byte safe UDP size).
+constexpr std::size_t videoPlaintextBytes = 1024;
+constexpr std::size_t videoPacketBytes = channelHeaderBytes + videoPlaintextBytes + channelTagBytes;
+using VideoPlaintext = std::array<unsigned char, videoPlaintextBytes>;
+using VideoPacket = std::array<unsigned char, videoPacketBytes>;
+
 class SecureChannel {
 public:
     // Both keys must be channelKeyBytes long. The channel takes ownership and wipes them.
@@ -50,11 +57,16 @@ public:
     // Returns true only for an authentic, never-before-seen packet; plaintextOut is
     // written only then. Any other input, of any length, is rejected without side effects.
     bool openPacket(std::span<const unsigned char> packet, ChannelPlaintext& plaintextOut);
+    // The same for video packets (type 0x11), with the same counter, ratchet and replay window.
+    bool sealVideoPacket(const VideoPlaintext& plaintext, VideoPacket& packetOut);
+    bool openVideoPacket(std::span<const unsigned char> packet, VideoPlaintext& plaintextOut);
 
     // Test hook: lets the self-test jump the sending counter close to an epoch boundary.
     void setSendingCounterForTest(std::uint64_t counter);
 
 private:
+    bool sealBytes(std::uint8_t packetType, std::span<const unsigned char> plaintext, std::span<unsigned char> packetOut);
+    bool openBytes(std::span<const unsigned char> packet, std::uint8_t expectedType, std::span<unsigned char> plaintextOut);
     SecureBuffer sendingKey;
     std::uint64_t sendingCounter = 0;
     std::uint64_t sendingEpoch = 0;

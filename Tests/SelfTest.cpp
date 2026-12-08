@@ -5,9 +5,13 @@
 #include "Crypto/PasswordHandshake.hpp"
 #include "Crypto/SecureChannel.hpp"
 #include "Functions/CallWorker.hpp"
+#include "Video/CameraCapture.hpp"
 #include "Functions/DebugLog.hpp"
 #include "Network/CallSession.hpp"
 #include "UI/FontRenderer.hpp"
+#include "Video/VideoCodec.hpp"
+#include "Crypto/VideoEndToEnd.hpp"
+#include "Network/VideoTransport.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -354,7 +358,8 @@ void testGroupCallOverLoopback() {
                 for (const auto& [packet, address] : packets) joiner.sendPacket(packet, address);
             };
             flushControl(*joinerA);
-            std::uint8_t idOfA = 0, generationOfA = 0;
+            std::uint8_t idOfA = 0;
+            JoinGeneration generationOfA = 0;
             const bool aAllows = waitUntil([&] {
                 std::lock_guard hostLock(host->peersMutex);
                 for (const auto& peer : host->peers) {
@@ -373,7 +378,7 @@ void testGroupCallOverLoopback() {
                 }
                 return std::uint8_t{0};
             };
-            auto sendChoiceFromB = [&](std::uint8_t generation) {
+            auto sendChoiceFromB = [&](JoinGeneration generation) {
                 {
                     std::lock_guard joinerLock(joinerB->peersMutex);
                     joinerB->peers.front()->urgentControlMessages.push_back(
@@ -381,7 +386,7 @@ void testGroupCallOverLoopback() {
                 }
                 flushControl(*joinerB);
             };
-            sendChoiceFromB(static_cast<std::uint8_t>(generationOfA + 1));
+            sendChoiceFromB(static_cast<JoinGeneration>(generationOfA + 1));
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
             check(wantedFromA() == 0, "A choice naming an earlier occupant of a reused id (wrong join generation) is ignored");
             sendChoiceFromB(generationOfA);
@@ -477,7 +482,7 @@ void testCallMessages() {
     auto tooManyDevices = profile;
     tooManyDevices[3] = static_cast<unsigned char>(maximumSharedMicrophones + 1);
     auto badChoice = encodeControlMessage(ChooseMicrophoneMessage{1, 1, 1, 3});
-    badChoice[4] = static_cast<unsigned char>(maximumSharedMicrophones);
+    badChoice[5] = static_cast<unsigned char>(maximumSharedMicrophones);
     auto badParticipant = encodeControlMessage(RosterEntryMessage{1, 1, ProfileMessage{"x", false, 0, 0}});
     badParticipant[1] = static_cast<unsigned char>(maximumRosterParticipants);
     auto badRosterEnd = encodeControlMessage(RosterEndMessage{{1}});
@@ -639,6 +644,196 @@ void testFontRenderer() {
     check(survived, "200 randomly damaged fonts are handled without crashing");
 }
 
+void testVideoTransport() {
+    std::vector<std::uint8_t> frameData(5000);
+    for (std::size_t index = 0; index < frameData.size(); ++index) frameData[index] = static_cast<std::uint8_t>(index * 7);
+    const auto fragments = splitVideoFrame(frameData, 1, true);
+    check(fragments.size() == 5 && std::all_of(fragments.begin(), fragments.end(), [](const VideoPlaintext& p) { return p.size() == 1024; }),
+          "Video frames are split into fixed 1024-byte pieces");
+    VideoReassembler reassembler;
+    std::optional<ReassembledVideoFrame> rebuilt;
+    for (auto it = fragments.rbegin(); it != fragments.rend(); ++it) rebuilt = reassembler.addFragment(*it);  // out of order
+    check(rebuilt && rebuilt->encoded == frameData && rebuilt->keyframe, "Video frames are rebuilt exactly, in any order");
+
+    // After a lost piece, frames that build on it are held back until a key frame, and a key frame is requested.
+    const auto deltaWithGap = splitVideoFrame(frameData, 2, false);
+    reassembler.addFragment(deltaWithGap[0]);  // the rest of frame 2 is "lost"
+    const auto nextDelta = splitVideoFrame(std::vector<std::uint8_t>(100, 1), 3, false);
+    check(!reassembler.addFragment(nextDelta[0]).has_value() && reassembler.takeLossNotice(),
+          "After a loss nothing is decoded until a key frame, and the viewer asks for one");
+    check(reassembler.addFragment(splitVideoFrame(std::vector<std::uint8_t>(100, 2), 4, true)[0]).has_value(),
+          "A key frame restarts the picture");
+
+    VideoPlaintext malformed = fragments[0];
+    malformed[6] = 9;  // piece index beyond the piece count
+    VideoPlaintext tooLong = fragments[0];
+    tooLong[9] = 0xFF;  // payload length beyond the packet
+    VideoReassembler fresh;
+    check(!fresh.addFragment(malformed) && !fresh.addFragment(tooLong) && !fresh.addFragment(videoPaddingPlaintext()),
+          "Malformed video pieces and padding are ignored");
+    check(splitVideoFrame(std::vector<std::uint8_t>(300000), 5, false).empty(), "Frames too large to send are refused");
+
+    VideoPacer pacer(100);
+    const auto start = std::chrono::steady_clock::now();
+    pacer.takeDuePackets(start);
+    pacer.queueFrame(splitVideoFrame(frameData, 6, true));
+    const auto sent = pacer.takeDuePackets(start + std::chrono::milliseconds(150));
+    const auto realPieces = std::count_if(sent.begin(), sent.end(), [](const VideoPlaintext& p) { return p[0] == VideoMessageKind::Fragment; });
+    check(sent.size() == 15 && realPieces == 5, "The pacer sends a constant 100 packets/s: 5 real pieces then padding in 150 ms");
+    check(!pacer.queueFrame(std::vector<VideoPlaintext>(150, videoPaddingPlaintext())), "The pacer refuses more than one second of backlog");
+
+    VideoQuality quality{320, 240, 15};
+    VideoFrameI420 picture;
+    picture.resize(320, 240);
+    for (int index = 0; index < 320 * 240; ++index) picture.luma()[index] = static_cast<std::uint8_t>(index % 251);
+    std::fill(picture.planes.begin() + 320 * 240, picture.planes.end(), std::uint8_t{128});
+    VideoEncoder encoder(quality);
+    VideoDecoder decoder;
+    std::vector<std::uint8_t> encoded;
+    bool keyframe = false;
+    RgbImage decoded;
+    check(encoder.encode(picture, true, encoded, keyframe) && keyframe && decoder.decode(encoded, decoded) && decoded.width == 320 &&
+              decoded.height == 240,
+          "VP8 encodes a picture and decodes it back at the same size");
+    check(!decoder.decode(std::vector<std::uint8_t>(64, 0xAB), decoded), "Damaged video data is refused by the decoder");
+    // A key frame header that declares 16000x16000 pixels is refused before the decoder allocates anything.
+    std::vector<std::uint8_t> hugeHeader(256, 0);
+    const std::uint8_t keyframeHeader[] = {0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x3E, 0x80, 0x3E};
+    std::copy(std::begin(keyframeHeader), std::end(keyframeHeader), hugeHeader.begin());
+    check(!decoder.decode(hugeHeader, decoded), "A video frame declaring a huge picture size is refused before decoding");
+    VideoReassembler jumping;
+    jumping.addFragment(splitVideoFrame(std::vector<std::uint8_t>(50, 1), 1, true)[0]);
+    check(jumping.addFragment(splitVideoFrame(std::vector<std::uint8_t>(50, 2), 900000, true)[0]).has_value(),
+          "A big jump in frame numbers resynchronizes on the next key frame instead of freezing the picture");
+}
+
+std::optional<std::uint8_t> participantIdOf(CallWorker& worker, const std::string& name) {
+    for (const ParticipantInfo& participant : worker.snapshot().participants) {
+        if (participant.name == name) return participant.participantId;
+    }
+    return std::nullopt;
+}
+
+// Camera end to end: a joiner with a test camera, a host who wants to watch it.
+void testCameraEndToEnd() {
+    const std::string password = "camera end to end test";
+    const auto port = static_cast<std::uint16_t>(40000 + randombytes_uniform(20000));
+    CallWorker host, joiner;
+    host.setMuted(true);
+    joiner.setMuted(true);
+    joiner.useTestCameraForTest();
+    host.startHosting(port, passwordBuffer(password), "Hosting Hana");
+    waitUntil([&] { return host.snapshot().phase == CallPhase::InCall; });
+    joiner.startJoining("127.0.0.1", port, passwordBuffer(password), "Joining Jo");
+    const bool connected = waitUntil([&] { return participantIdOf(host, "Joining Jo").has_value(); }, 8000);
+    check(connected, "Camera: joiner connected");
+    if (!connected) return;
+    const std::uint8_t joinerId = *participantIdOf(host, "Joining Jo");
+
+    CameraSettings cameraOnForNobody;
+    cameraOnForNobody.cameraOn = true;
+    joiner.setCameraSettings(cameraOnForNobody);
+    host.watchCamera(joinerId);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    check(!host.snapshot().watchedCamera && joiner.snapshot().myCameraWatchers == 0 && joiner.snapshot().ownCameraPreview,
+          "Camera: without permission the host gets no picture and the joiner sends nothing (but sees its own preview)");
+
+    CameraSettings cameraOnForHost = cameraOnForNobody;
+    cameraOnForHost.allowedViewers = {{hostParticipantId, 0}};
+    joiner.setCameraSettings(cameraOnForHost);
+    check(waitUntil([&] { const auto picture = host.snapshot().watchedCamera; return picture && picture->width == 320; }, 6000),
+          "Camera: once allowed, the host sees the joiner's camera");
+    check(joiner.snapshot().myCameraWatchers == 1, "Camera: the joiner sees that one person is watching");
+
+    joiner.setCameraSettings(cameraOnForNobody);
+    check(waitUntil([&] { return joiner.snapshot().myCameraWatchers == 0; }, 3000), "Camera: revoking permission stops the video");
+    joiner.requestHangUp();
+    host.requestHangUp();
+    check(joiner.waitUntilStopped(std::chrono::seconds(3)) && host.waitUntilStopped(std::chrono::seconds(3)), "Camera: both stop cleanly");
+}
+
+void testCameraListing() {
+    const auto cameras = listCameras();
+    if (cameras.empty()) {
+        std::printf("[SKIP] No camera: camera listing not checked\n");
+        return;
+    }
+    check(std::all_of(cameras.begin(), cameras.end(), [](const CameraDevice& camera) { return !camera.name.empty(); }),
+          std::format("Found {} camera(s), metadata devices left out", cameras.size()));
+}
+
+void testVideoEndToEnd() {
+    const VideoKeyPair alice = generateVideoKeyPair(), bob = generateVideoKeyPair(), host = generateVideoKeyPair();
+    const SecureBuffer aliceSide = deriveVideoPairKey(alice, bob.publicKey), bobSide = deriveVideoPairKey(bob, alice.publicKey);
+    check(!aliceSide.empty() && aliceSide.size() == bobSide.size() &&
+              sodium_memcmp(aliceSide.data(), bobSide.data(), aliceSide.size()) == 0,
+          "Video: both people of a pair derive the same pair key");
+    check(!videoVerificationCode(alice.publicKey, bob.publicKey).empty() &&
+              videoVerificationCode(alice.publicKey, bob.publicKey) == videoVerificationCode(bob.publicKey, alice.publicKey) &&
+              videoVerificationCode(alice.publicKey, bob.publicKey) != videoVerificationCode(alice.publicKey, host.publicKey),
+          "Video: both see the same video code, and a swapped key (a host in the middle) changes it");
+    check(videoVerificationCode(alice.publicKey, bob.publicKey).size() == 23, "Video: the video code has 20 characters (100 bits)");
+    SecureBuffer streamKey(videoKeyBytes);
+    randombytes_buf(streamKey.data(), streamKey.size());
+    const auto wrapped = wrapStreamKey(aliceSide, streamKey, 7, alice.publicKey, bob.publicKey);
+    const auto unwrapped = unwrapStreamKey(bobSide, wrapped, 7, alice.publicKey, bob.publicKey);
+    check(unwrapped && sodium_memcmp(unwrapped->data(), streamKey.data(), videoKeyBytes) == 0, "Video: a stream key reaches the allowed viewer");
+    check(!unwrapStreamKey(deriveVideoPairKey(host, alice.publicKey), wrapped, 7, alice.publicKey, host.publicKey) &&
+              !unwrapStreamKey(bobSide, wrapped, 8, alice.publicKey, bob.publicKey),
+          "Video: anyone else, or the same key under another epoch, cannot open it");
+    check(!unwrapStreamKey(aliceSide, wrapped, 7, bob.publicKey, alice.publicKey),
+          "Video: a wrapped key reflected back to its sender is refused (direction is bound)");
+    const std::vector<std::uint8_t> frame(500, 0x42);
+    auto protectedFrame = encryptVideoFrame(streamKey, 7, 99, true, frame);
+    check(protectedFrameEpoch(protectedFrame) == 7 &&
+              decryptVideoFrame(*unwrapped, 99, true, protectedFrame) == std::optional<std::vector<std::uint8_t>>(frame),
+          "Video: a frame decrypts with the stream key");
+    auto tampered = protectedFrame;
+    tampered[100] ^= 1;
+    check(!decryptVideoFrame(*unwrapped, 99, true, tampered) && !decryptVideoFrame(*unwrapped, 100, true, protectedFrame) &&
+              !decryptVideoFrame(*unwrapped, 99, false, protectedFrame),
+          "Video: changed bytes, frame numbers or key-frame flags are detected");
+}
+
+// Three people: Ana shares her camera only with Bo; the host relays it but must not be able to read it.
+void testHostCannotSeeVideo() {
+    const std::string password = "host cannot see this";
+    const auto port = static_cast<std::uint16_t>(40000 + randombytes_uniform(20000));
+    CallWorker host, ana, bo;
+    for (CallWorker* worker : {&host, &ana, &bo}) worker->setMuted(true);
+    ana.useTestCameraForTest();
+    host.startHosting(port, passwordBuffer(password), "Relay Host");
+    waitUntil([&] { return host.snapshot().phase == CallPhase::InCall; });
+    ana.startJoining("127.0.0.1", port, passwordBuffer(password), "Ana");
+    bo.startJoining("127.0.0.1", port, passwordBuffer(password), "Bo");
+    const bool everyoneThere = waitUntil([&] {
+        return participantIdOf(host, "Ana") && participantIdOf(host, "Bo") && participantIdOf(ana, "Bo") && participantIdOf(bo, "Ana");
+    }, 10000);
+    check(everyoneThere, "E2E video: three people connected");
+    if (!everyoneThere) return;
+    ParticipantInfo boAsSeenByAna, anaAsSeenByBo;
+    for (const auto& person : ana.snapshot().participants) if (person.name == "Bo") boAsSeenByAna = person;
+    for (const auto& person : bo.snapshot().participants) if (person.name == "Ana") anaAsSeenByBo = person;
+    check(!boAsSeenByAna.videoCode.empty() && boAsSeenByAna.videoCode == anaAsSeenByBo.videoCode,
+          "E2E video: Ana and Bo see the same video code for each other");
+
+    CameraSettings onlyBo;
+    onlyBo.cameraOn = true;
+    onlyBo.allowedViewers = {{boAsSeenByAna.participantId, boAsSeenByAna.joinGeneration}};
+    ana.setCameraSettings(onlyBo);
+    bo.watchCamera(anaAsSeenByBo.participantId);
+    host.watchCamera(*participantIdOf(host, "Ana"));
+    check(waitUntil([&] { const auto picture = bo.snapshot().watchedCamera; return picture && picture->width == 320; }, 8000),
+          "E2E video: Bo sees Ana's camera through the host");
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    check(host.snapshot().knownVideoKeys == 0 && !host.snapshot().watchedCamera,
+          "E2E video: the host relays Ana's video but holds no key to it and shows nothing");
+    for (CallWorker* worker : {&bo, &ana, &host}) worker->requestHangUp();
+    check(bo.waitUntilStopped(std::chrono::seconds(3)) && ana.waitUntilStopped(std::chrono::seconds(3)) &&
+              host.waitUntilStopped(std::chrono::seconds(3)),
+          "E2E video: everyone stops cleanly");
+}
+
 }  // namespace
 
 int main() {
@@ -654,6 +849,11 @@ int main() {
     testMicrophoneListing();
     testMicrophoneChoiceEndToEnd();
     testFontRenderer();
+    testVideoTransport();
+    testCameraListing();
+    testCameraEndToEnd();
+    testVideoEndToEnd();
+    testHostCannotSeeVideo();
     std::printf("\n%s: %d failed check(s)\n", failedCheckCount == 0 ? "ALL PASSED" : "FAILURES", failedCheckCount);
     return failedCheckCount == 0 ? 0 : 1;
 }

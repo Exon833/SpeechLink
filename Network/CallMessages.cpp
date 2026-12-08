@@ -29,6 +29,13 @@ std::optional<std::string> readText(const ChannelPlaintext& plaintext, std::size
 bool isValidDeviceIndex(std::uint8_t index) { return index < maximumSharedMicrophones; }
 bool isValidDeviceCount(std::uint8_t count) { return count <= maximumSharedMicrophones; }
 bool isValidParticipantId(std::uint8_t id) { return id < maximumRosterParticipants; }
+void writeGeneration(ChannelPlaintext& plaintext, std::size_t position, JoinGeneration generation) {
+    plaintext[position] = static_cast<unsigned char>(generation >> 8);
+    plaintext[position + 1] = static_cast<unsigned char>(generation & 0xFF);
+}
+JoinGeneration readGeneration(const ChannelPlaintext& plaintext, std::size_t position) {
+    return static_cast<JoinGeneration>((plaintext[position] << 8) | plaintext[position + 1]);
+}
 
 }  // namespace
 
@@ -100,6 +107,7 @@ ChannelPlaintext encodeControlMessage(const ControlMessage& message) {
             plaintext[2] = content.deviceListVersion;
             plaintext[3] = content.deviceCount;
             writeText(plaintext, 4, content.name, maximumNameBytes);
+            std::copy(content.videoPublicKey.begin(), content.videoPublicKey.end(), plaintext.begin() + 40);
         } else if constexpr (std::is_same_v<Type, OwnDeviceMessage>) {
             plaintext[0] = VoiceMessageKind::OwnDevice;
             plaintext[1] = content.deviceListVersion;
@@ -108,11 +116,13 @@ ChannelPlaintext encodeControlMessage(const ControlMessage& message) {
         } else if constexpr (std::is_same_v<Type, RosterEntryMessage>) {
             plaintext[0] = VoiceMessageKind::RosterEntry;
             plaintext[1] = content.participantId;
-            plaintext[2] = content.joinGeneration;
-            plaintext[3] = content.profile.allowsMicrophoneChoice ? 1 : 0;
-            plaintext[4] = content.profile.deviceListVersion;
-            plaintext[5] = content.profile.deviceCount;
-            writeText(plaintext, 6, content.profile.name, maximumNameBytes);
+            writeGeneration(plaintext, 2, content.joinGeneration);
+            plaintext[4] = content.profile.allowsMicrophoneChoice ? 1 : 0;
+            plaintext[5] = content.profile.deviceListVersion;
+            plaintext[6] = content.profile.deviceCount;
+            plaintext[7] = content.cameraAvailableToYou ? 1 : 0;
+            writeText(plaintext, 8, content.profile.name, maximumNameBytes);
+            std::copy(content.profile.videoPublicKey.begin(), content.profile.videoPublicKey.end(), plaintext.begin() + 48);
         } else if constexpr (std::is_same_v<Type, RosterDeviceMessage>) {
             plaintext[0] = VoiceMessageKind::RosterDevice;
             plaintext[1] = content.participantId;
@@ -127,13 +137,37 @@ ChannelPlaintext encodeControlMessage(const ControlMessage& message) {
         } else if constexpr (std::is_same_v<Type, ChooseMicrophoneMessage>) {
             plaintext[0] = VoiceMessageKind::ChooseMicrophone;
             plaintext[1] = content.participantId;
-            plaintext[2] = content.joinGeneration;
-            plaintext[3] = content.deviceListVersion;
-            plaintext[4] = content.deviceIndex;
+            writeGeneration(plaintext, 2, content.joinGeneration);
+            plaintext[4] = content.deviceListVersion;
+            plaintext[5] = content.deviceIndex;
         } else if constexpr (std::is_same_v<Type, MicrophoneDemandMessage>) {
             plaintext[0] = VoiceMessageKind::MicrophoneDemand;
             plaintext[1] = content.deviceListVersion;
             plaintext[2] = content.deviceBitmap;
+        } else if constexpr (std::is_same_v<Type, CameraStateMessage>) {
+            plaintext[0] = VoiceMessageKind::CameraState;
+            plaintext[1] = content.cameraOn ? 1 : 0;
+            const std::size_t count = std::min(content.allowedViewers.size(), maximumRosterParticipants - 1);
+            plaintext[2] = static_cast<unsigned char>(count);
+            for (std::size_t index = 0; index < count; ++index) {
+                plaintext[3 + 3 * index] = content.allowedViewers[index].participantId;
+                writeGeneration(plaintext, 4 + 3 * index, content.allowedViewers[index].joinGeneration);
+            }
+        } else if constexpr (std::is_same_v<Type, WatchCameraMessage>) {
+            plaintext[0] = VoiceMessageKind::WatchCamera;
+            plaintext[1] = content.owner.participantId;
+            writeGeneration(plaintext, 2, content.owner.joinGeneration);
+        } else if constexpr (std::is_same_v<Type, VideoDemandMessage>) {
+            plaintext[0] = VoiceMessageKind::VideoDemand;
+            plaintext[1] = content.watcherCount;
+        } else if constexpr (std::is_same_v<Type, KeyframeRequestMessage>) {
+            plaintext[0] = VoiceMessageKind::KeyframeRequest;
+        } else if constexpr (std::is_same_v<Type, StreamKeyMessage>) {
+            plaintext[0] = VoiceMessageKind::StreamKey;
+            plaintext[1] = content.person.participantId;
+            writeGeneration(plaintext, 2, content.person.joinGeneration);
+            for (std::size_t index = 0; index < 4; ++index) plaintext[4 + index] = static_cast<unsigned char>(content.keyEpoch >> (24 - 8 * index));
+            std::copy(content.wrappedKey.begin(), content.wrappedKey.end(), plaintext.begin() + 8);
         }
     }, message);
     return plaintext;
@@ -145,7 +179,9 @@ std::optional<ControlMessage> decodeControlMessage(const ChannelPlaintext& plain
             if (plaintext[1] > 1 || !isValidDeviceCount(plaintext[3])) return std::nullopt;
             auto name = readText(plaintext, 4, maximumNameBytes);
             if (!name) return std::nullopt;
-            return ProfileMessage{std::move(*name), plaintext[1] == 1, plaintext[2], plaintext[3]};
+            ProfileMessage profile{std::move(*name), plaintext[1] == 1, plaintext[2], plaintext[3], {}};
+            std::copy_n(plaintext.begin() + 40, videoPublicKeyBytes, profile.videoPublicKey.begin());
+            return profile;
         }
         case VoiceMessageKind::OwnDevice: {
             if (!isValidDeviceIndex(plaintext[2])) return std::nullopt;
@@ -154,11 +190,15 @@ std::optional<ControlMessage> decodeControlMessage(const ChannelPlaintext& plain
             return OwnDeviceMessage{plaintext[1], plaintext[2], std::move(*description)};
         }
         case VoiceMessageKind::RosterEntry: {
-            if (!isValidParticipantId(plaintext[1]) || plaintext[3] > 1 || !isValidDeviceCount(plaintext[5])) return std::nullopt;
-            auto name = readText(plaintext, 6, maximumNameBytes);
+            if (!isValidParticipantId(plaintext[1]) || plaintext[4] > 1 || !isValidDeviceCount(plaintext[6]) || plaintext[7] > 1) {
+                return std::nullopt;
+            }
+            auto name = readText(plaintext, 8, maximumNameBytes);
             if (!name) return std::nullopt;
-            return RosterEntryMessage{plaintext[1], plaintext[2],
-                                      ProfileMessage{std::move(*name), plaintext[3] == 1, plaintext[4], plaintext[5]}};
+            RosterEntryMessage entry{plaintext[1], readGeneration(plaintext, 2),
+                                     ProfileMessage{std::move(*name), plaintext[4] == 1, plaintext[5], plaintext[6], {}}, plaintext[7] == 1};
+            std::copy_n(plaintext.begin() + 48, videoPublicKeyBytes, entry.profile.videoPublicKey.begin());
+            return entry;
         }
         case VoiceMessageKind::RosterDevice: {
             if (!isValidParticipantId(plaintext[1]) || !isValidDeviceIndex(plaintext[3])) return std::nullopt;
@@ -178,12 +218,38 @@ std::optional<ControlMessage> decodeControlMessage(const ChannelPlaintext& plain
         }
         case VoiceMessageKind::ChooseMicrophone:
             if (!isValidParticipantId(plaintext[1]) ||
-                (plaintext[4] != defaultMicrophoneChoice && !isValidDeviceIndex(plaintext[4]))) {
+                (plaintext[5] != defaultMicrophoneChoice && !isValidDeviceIndex(plaintext[5]))) {
                 return std::nullopt;
             }
-            return ChooseMicrophoneMessage{plaintext[1], plaintext[2], plaintext[3], plaintext[4]};
+            return ChooseMicrophoneMessage{plaintext[1], readGeneration(plaintext, 2), plaintext[4], plaintext[5]};
         case VoiceMessageKind::MicrophoneDemand:
             return MicrophoneDemandMessage{plaintext[1], plaintext[2]};
+        case VoiceMessageKind::CameraState: {
+            const std::size_t count = plaintext[2];
+            if (plaintext[1] > 1 || count > maximumRosterParticipants - 1) return std::nullopt;
+            CameraStateMessage message{plaintext[1] == 1, {}};
+            for (std::size_t index = 0; index < count; ++index) {
+                if (!isValidParticipantId(plaintext[3 + 3 * index])) return std::nullopt;
+                message.allowedViewers.push_back({plaintext[3 + 3 * index], readGeneration(plaintext, 4 + 3 * index)});
+            }
+            return message;
+        }
+        case VoiceMessageKind::WatchCamera:
+            if (plaintext[1] != noCameraWatched && !isValidParticipantId(plaintext[1])) return std::nullopt;
+            return WatchCameraMessage{{plaintext[1], readGeneration(plaintext, 2)}};
+        case VoiceMessageKind::VideoDemand:
+            if (plaintext[1] > maximumRosterParticipants) return std::nullopt;
+            return VideoDemandMessage{plaintext[1]};
+        case VoiceMessageKind::KeyframeRequest:
+            return KeyframeRequestMessage{};
+        case VoiceMessageKind::StreamKey: {
+            if (!isValidParticipantId(plaintext[1])) return std::nullopt;
+            const std::uint32_t epoch = (std::uint32_t{plaintext[4]} << 24) | (std::uint32_t{plaintext[5]} << 16) |
+                                        (std::uint32_t{plaintext[6]} << 8) | plaintext[7];
+            StreamKeyMessage message{{plaintext[1], readGeneration(plaintext, 2)}, epoch, {}};
+            std::copy_n(plaintext.begin() + 8, wrappedStreamKeyBytes, message.wrappedKey.begin());
+            return message;
+        }
         default:
             return std::nullopt;
     }

@@ -18,6 +18,7 @@ pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium>=1.0.22)
 pkg_check_modules(OPUS REQUIRED IMPORTED_TARGET opus)
 pkg_check_modules(PORTAUDIO REQUIRED IMPORTED_TARGET portaudio-2.0)
 pkg_check_modules(PULSE REQUIRED IMPORTED_TARGET libpulse libpulse-simple)  # listing and recording named microphones
+pkg_check_modules(VPX REQUIRED IMPORTED_TARGET vpx)  # VP8 video codec (cameras are read directly through Video4Linux2)
 pkg_check_modules(XLIB REQUIRED IMPORTED_TARGET x11)
 find_package(Threads REQUIRED)
 
@@ -53,12 +54,18 @@ add_library(speechlink_core STATIC
     Functions/DebugLog.cpp
     Functions/SecureMemory.cpp
     Functions/CallWorker.cpp
+    Functions/CallWorkerVideo.cpp
     Crypto/PasswordHandshake.cpp
     Crypto/SecureChannel.cpp
+    Crypto/VideoEndToEnd.cpp
     Network/UdpSocket.cpp
     Network/CallMessages.cpp
     Network/CallSession.cpp
     Network/CallSessionSharing.cpp
+    Network/CallSessionVideo.cpp
+    Network/VideoTransport.cpp
+    Video/CameraCapture.cpp
+    Video/VideoCodec.cpp
     Audio/AudioDevice.cpp
     Audio/MicrophoneSources.cpp
     Audio/VoiceCodec.cpp
@@ -68,7 +75,7 @@ target_include_directories(speechlink_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(speechlink_core PUBLIC ${SPEECHLINK_COMPILE_FLAGS})
 target_link_options(speechlink_core PUBLIC ${SPEECHLINK_LINK_FLAGS})
 target_link_libraries(speechlink_core PUBLIC
-    PkgConfig::SODIUM PkgConfig::OPUS PkgConfig::PORTAUDIO PkgConfig::PULSE Threads::Threads)
+    PkgConfig::SODIUM PkgConfig::OPUS PkgConfig::PORTAUDIO PkgConfig::PULSE PkgConfig::VPX Threads::Threads)
 
 add_executable(speechlink Main/Main.cpp UI/Window.cpp UI/Widgets.cpp)
 target_link_libraries(speechlink PRIVATE speechlink_core PkgConfig::XLIB)

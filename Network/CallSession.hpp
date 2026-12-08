@@ -25,6 +25,7 @@
 #include "Crypto/SecureChannel.hpp"
 #include "Network/CallMessages.hpp"
 #include "Network/UdpSocket.hpp"
+#include "Network/VideoTransport.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -70,7 +71,7 @@ struct ConnectedPeer {
 
     // Sharing (see CallSessionSharing.cpp). Host side: what this joiner told us about itself.
     std::uint8_t participantId = hostParticipantId;  // the host assigns 1..15; the host itself is 0
-    std::uint8_t joinGeneration = 0;                 // different for every join, even when an id is reused
+    JoinGeneration joinGeneration = 0;               // different for every join, even when an id is reused
     ProfileMessage profile;                          // name, consent, microphone list version and count
     std::array<std::string, maximumSharedMicrophones> deviceDescriptions;  // only kept while choice is allowed
     std::map<std::uint8_t, std::uint8_t> chosenMicrophones;  // host side: owner id -> device this joiner wants to hear
@@ -78,6 +79,15 @@ struct ConnectedPeer {
     std::deque<ChannelPlaintext> urgentControlMessages;     // changes, sent first (bounded)
     std::deque<ChannelPlaintext> controlQueue;              // the regular full-state cycle (bounded by the roster)
     int urgentMessagesInARow = 0;                           // fairness between changes and the full cycle
+
+    // Camera (see CallSessionVideo.cpp). Host side: this joiner's camera, who may watch it, whom it watches.
+    bool cameraOn = false;
+    std::vector<ParticipantReference> cameraViewers;
+    ParticipantReference watching{noCameraWatched, 0};
+    int lastSentVideoDemand = -1;
+    std::chrono::steady_clock::time_point lastKeyframeRequestSent{};
+    std::chrono::steady_clock::time_point videoRateWindowStart{};
+    unsigned videoPacketsInWindow = 0;
     unsigned malformedMessageCount = 0;                     // for throttled logging
 };
 
@@ -88,14 +98,21 @@ struct ParticipantInfo {
     std::string checkCode;  // only for direct links (the host sees everyone's; a joiner sees the host's)
     float level = 0.0f;
     bool levelKnown = false;  // only the host hears each person separately
+    std::string videoCode;    // compare by voice: if it matches, not even the host can see video between you
+    bool videoKeyChanged = false;  // their video key changed after it was first seen: treated as an attack
     bool allowsMicrophoneChoice = false;
     std::vector<std::string> microphones;  // empty unless that person allows choosing
     std::uint8_t chosenMicrophone = defaultMicrophoneChoice;  // what I chose to hear from them
+    JoinGeneration joinGeneration = 0;  // with participantId: this exact person
+    bool cameraAvailable = false;   // their camera is on and they allow me to watch it
+    bool mayWatchMyCamera = false;  // I allow them to watch my camera
+    bool watchingThem = false;      // I am watching their camera
 };
 
 // A joiner's view of another person in the call, from the host's roster messages.
 struct RosterParticipant {
-    std::uint8_t joinGeneration = 0;
+    JoinGeneration joinGeneration = 0;
+    bool cameraAvailableToMe = false;
     ProfileMessage profile;
     std::array<std::string, maximumSharedMicrophones> deviceDescriptions;
 };
@@ -141,6 +158,22 @@ public:
                                         std::span<const unsigned char> encodedFrame, ChannelPacket& packetOut);
     // Every 5th frame, one control message per peer (fixed rate, so changes are not visible on the wire).
     void appendDueControlPacketsLocked(std::vector<std::pair<ChannelPacket, PeerAddress>>& outgoing);
+
+    // ---- Camera (CallSessionVideo.cpp) ----
+    // Turns this person's camera on or off and sets who may watch it: exact people (id + join generation),
+    // so a newcomer who later gets the same id is never allowed by an old tick.
+    void setLocalCamera(bool cameraOn, const std::vector<ParticipantReference>& allowedViewers);
+    void watchCamera(std::uint8_t ownerParticipantId);  // noCameraWatched = stop watching
+    int myCameraWatcherCount();                         // allowed people watching me; 0 = send no video
+    bool takeKeyframeRequestForMe();
+    void requestKeyframeForWatchedCamera();
+    std::vector<std::pair<std::uint8_t, ReassembledVideoFrame>> takeReceivedVideoFrames();  // (owner id, frame)
+    // End-to-end video layer (see Crypto/VideoEndToEnd.hpp): the host only ever forwards ciphertext.
+    std::vector<std::uint8_t> encryptMyVideoFrame(std::span<const std::uint8_t> encodedFrame, std::uint32_t frameNumber, bool keyframe);
+    std::optional<std::vector<std::uint8_t>> decryptVideoFrameFrom(std::uint8_t ownerParticipantId, const ReassembledVideoFrame& frame);
+    int knownStreamKeyCount();  // self-test: how many other people's stream keys this person holds
+    // With peersMutex held: seals one of my video packets for everyone allowed who is watching me.
+    void sealMyVideoForViewersLocked(const VideoPlaintext& plaintext, std::vector<std::pair<VideoPacket, PeerAddress>>& outgoing);
 
     // Empty while the call is running; the reason once it has ended (joining side only).
     std::string endReason();
@@ -197,7 +230,7 @@ private:
     // Sharing internals, peersMutex held:
     void handleSharingMessageLocked(ConnectedPeer& peer, const ChannelPlaintext& plaintext);
     void applyPeerProfileLocked(ConnectedPeer& peer, const ProfileMessage& profile);
-    bool isValidChoiceLocked(const ConnectedPeer* listener, std::uint8_t ownerId, std::uint8_t joinGeneration,
+    bool isValidChoiceLocked(const ConnectedPeer* listener, std::uint8_t ownerId, JoinGeneration joinGeneration,
                              std::uint8_t version, std::uint8_t deviceIndex) const;
     void pushUrgentLocked(ConnectedPeer& peer, const ChannelPlaintext& message);
     // Host: tells every joiner at once about a change (a join, a leave, a new name or consent).
@@ -205,6 +238,19 @@ private:
     RosterEndMessage rosterEndForLocked(const ConnectedPeer& recipient) const;
     void forgetChoicesOfOwnerLocked(std::uint8_t ownerId);
     void refillControlQueueLocked(ConnectedPeer& peer);
+    // Camera internals, peersMutex held:
+    void handleVideoPacketLocked(ConnectedPeer& sender, VideoPlaintext& plaintext);
+    bool handleCameraMessageLocked(ConnectedPeer& peer, const ControlMessage& message);  // true if it was one
+    bool mayWatchLocked(const ParticipantReference& viewer, std::uint8_t ownerParticipantId) const;
+    int watcherCountLocked(std::uint8_t ownerParticipantId) const;
+    void requestKeyframeFromOwnerLocked(std::uint8_t ownerParticipantId);
+    void receiveWatchedVideoLocked(std::uint8_t ownerParticipantId, const VideoPlaintext& plaintext);
+    std::optional<VideoPublicKey> videoPublicKeyOfLocked(const ParticipantReference& person) const;
+    void rotateMyStreamKeyLocked();
+    std::optional<StreamKeyMessage> wrappedStreamKeyForLocked(const ParticipantReference& viewer) const;
+    void handleStreamKeyLocked(ConnectedPeer& peer, const StreamKeyMessage& message);
+    void noteVideoPublicKeyLocked(const ParticipantReference& person, const VideoPublicKey& key);  // pins the first one
+    void distributeMyStreamKeyLocked();
     std::uint8_t lowestFreeParticipantIdLocked() const;
     void endCall(const std::string& reason);
     void logRefusal(const PeerAddress& sender, const std::string& reason);
@@ -238,7 +284,32 @@ private:
     std::uint8_t demandFromHost = 0;                    // joining side: bitmap the host asked for
     std::uint8_t demandFromHostVersion = 0;
     std::uint64_t audioFrameCount = 0;
-    std::uint8_t nextJoinGeneration = 1;
+    // Camera state, guarded by peersMutex.
+    bool localCameraOn = false;
+    std::vector<ParticipantReference> localCameraViewers;
+    ParticipantReference localWatching{noCameraWatched, 0};
+    std::uint8_t videoDemandFromHost = 0;  // joining side: allowed viewers watching me
+    bool keyframeRequestedOfMe = false;
+    std::chrono::steady_clock::time_point lastOwnKeyframeRequest{};
+    VideoReassembler watchedVideoReassembler;
+    std::uint8_t watchedVideoOwner = noCameraWatched;
+    std::deque<std::pair<std::uint8_t, ReassembledVideoFrame>> receivedVideoFrames;
+    std::vector<std::pair<VideoPacket, PeerAddress>> forwardedVideoPackets;  // filled under peersMutex, sent after it
+    // End-to-end video keys, guarded by peersMutex.
+    VideoKeyPair localVideoKeys = generateVideoKeyPair();
+    SecureBuffer myStreamKey;
+    std::uint32_t myStreamKeyEpoch = 0;  // only grows, so replayed old keys are recognised
+    struct ReceivedStreamKey {
+        JoinGeneration ownerGeneration = 0;
+        std::uint32_t keyEpoch = 0;
+        SecureBuffer key;
+    };
+    std::map<std::uint8_t, std::deque<ReceivedStreamKey>> receivedStreamKeys;  // newest two per owner
+    std::map<std::uint8_t, std::uint32_t> highestStreamKeyEpoch;               // per owner
+    std::map<std::uint8_t, std::uint32_t> lastDecryptedVideoFrame;             // per owner: frames only move forward
+    std::map<std::pair<std::uint8_t, JoinGeneration>, VideoPublicKey> pinnedVideoKeys;
+    std::vector<std::pair<std::uint8_t, JoinGeneration>> changedVideoKeys;     // pinned key later replaced: distrusted
+    JoinGeneration nextJoinGeneration = 1;
 
     // Handshake thread (host only).
     std::mutex handshakeMutex;
