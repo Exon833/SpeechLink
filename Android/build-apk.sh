@@ -18,6 +18,8 @@ java_home=${JAVA_HOME:-$HOME/Android/jdk-21.0.13.1+2}
 keystore=${SPEECHLINK_KEYSTORE:-$HOME/.android/debug.keystore}
 export SPEECHLINK_KEYSTORE_PASSWORD=${SPEECHLINK_KEYSTORE_PASSWORD:-android}  # passed by name: never on a command line
 version=$(sed -n 's/^project(SpeechLink VERSION \([0-9.]*\).*/\1/p' "$project_directory/CMakeLists.txt")
+# Android installs an update only if this number grows: 1.2.0 -> 10200.
+version_code=$(echo "$version" | awk -F. '{ print $1 * 10000 + $2 * 100 + $3 }')
 [ -f "$prefix/lib/libsodium.a" ] || { echo "Run Android/build-dependencies.sh first" >&2; exit 1; }
 
 # The libraries live outside the NDK's sysroot, so CMake may look for them there too.
@@ -37,7 +39,7 @@ mkdir -p "$apk_directory/lib/arm64-v8a" "$apk_directory/classes"
     $(find "$apk_directory/classes" -name '*.class')
 "$android_build_tools/aapt2" link -o "$apk_directory/unaligned.apk" --manifest "$project_directory/Android/AndroidManifest.xml" \
     -I "$android_platform_jar" --min-sdk-version "$android_minimum_api" --target-sdk-version 37 \
-    --version-code 1 --version-name "$version"
+    --version-code "$version_code" --version-name "$version"
 # Stored uncompressed (-0): Android maps the library straight from the APK (extractNativeLibs="false").
 (cd "$apk_directory" && "$java_home/bin/jar" -uM0f unaligned.apk classes.dex lib/arm64-v8a/libspeechlink.so)
 "$android_build_tools/zipalign" -P 16 -f 4 "$apk_directory/unaligned.apk" "$apk_directory/aligned.apk"

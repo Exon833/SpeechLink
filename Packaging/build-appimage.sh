@@ -22,7 +22,7 @@ install -m 755 "$build_directory/speechlink" "$app_directory/usr/bin/speechlink"
 
 # Bundle libraries that are not on every distribution. glibc, X11 and the sound server
 # libraries (ALSA, JACK, PipeWire) must come from the host system, as in the AppImage exclude list.
-for library_name in libsodium.so libopus.so libportaudio.so libstdc++.so libgcc_s.so; do
+for library_name in libsodium.so libopus.so libportaudio.so libvpx.so libstdc++.so libgcc_s.so; do
     library_path=$(ldd "$build_directory/speechlink" | awk -v name="$library_name" 'index($1, name) == 1 { print $3 }')
     [ -n "$library_path" ] || { echo "Library $library_name not found" >&2; exit 1; }
     cp -L "$library_path" "$app_directory/usr/lib/"
