@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <unistd.h>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -82,13 +83,13 @@ std::string PeerAddress::toString() const {
         sockaddr_in address{};
         std::memcpy(&address, &storage, sizeof address);
         inet_ntop(AF_INET, &address.sin_addr, hostText, sizeof hostText);
-        return std::format("{}:{}", hostText, ntohs(address.sin_port));
+        return std::format("{}:{}", std::string_view(hostText), ntohs(address.sin_port));  // not the whole array (libc++)
     }
     if (storage.ss_family == AF_INET6) {
         sockaddr_in6 address{};
         std::memcpy(&address, &storage, sizeof address);
         inet_ntop(AF_INET6, &address.sin6_addr, hostText, sizeof hostText);
-        return std::format("[{}]:{}", hostText, ntohs(address.sin6_port));
+        return std::format("[{}]:{}", std::string_view(hostText), ntohs(address.sin6_port));
     }
     return "unknown address";
 }
