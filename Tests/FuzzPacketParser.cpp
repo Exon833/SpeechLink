@@ -1,4 +1,5 @@
-// SpeechLink - libFuzzer harness for everything that parses bytes from the network.
+// SpeechLink - libFuzzer harness for everything that parses bytes from the network, plus the Android
+// glue's local parsers (camera picture layouts and on-screen keyboard text), selected by the first byte.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Build: cmake -B build-fuzz -DCMAKE_CXX_COMPILER=clang++ -DSPEECHLINK_FUZZ=ON && cmake --build build-fuzz
 // Run:   mkdir -p build-fuzz/corpus && ./build-fuzz/speechlink_fuzz build-fuzz/corpus Tests/FuzzSeeds -max_total_time=600
@@ -8,6 +9,7 @@
 #include "UI/FontRenderer.hpp"
 #include "Network/VideoTransport.hpp"
 #include "Video/VideoCodec.hpp"
+#include "Android/AndroidPlatform.hpp"
 
 #include <vector>
 
@@ -35,6 +37,37 @@ extern "C" int LLVMFuzzerTestOneInput(const unsigned char* data, std::size_t siz
                 (void)decoder.decode(frame->encoded, picture);
             }
             (void)reassembler.takeLossNotice();
+        }
+        return 0;
+    }
+    if (size >= 12 && data[0] == 'C') {
+        // Camera mode: sizes, strides and rotation from the input, the rest as the three planes.
+        // Each plane is its own allocation, so ASan catches any read past its end.
+        const auto byteAt = [&](std::size_t index) { return static_cast<int>(data[index]); };
+        CameraPlanes planes;
+        planes.width = byteAt(1) | (byteAt(2) & 3) << 8;
+        planes.height = byteAt(3) | (byteAt(4) & 3) << 8;
+        planes.lumaRowStride = byteAt(5) | (byteAt(6) & 7) << 8;
+        planes.chromaRowStride = byteAt(7) | (byteAt(8) & 7) << 8;
+        planes.chromaPixelStride = byteAt(9) % 6;
+        const int rotation = (byteAt(10) % 5) * 90 - (byteAt(10) % 7 == 3 ? 45 : 0);
+        const std::size_t rest = size - 12, third = rest / 3;
+        const std::vector<std::uint8_t> luma(data + 12, data + 12 + third), blue(data + 12 + third, data + 12 + 2 * third),
+            red(data + 12 + 2 * third, data + size);
+        planes.luma = luma;
+        planes.chromaBlue = blue;
+        planes.chromaRed = red;
+        VideoFrameI420 output;
+        output.resize(2 + byteAt(11) % 64, 2 + (byteAt(11) / 4) % 48);
+        (void)convertCameraPlanesToI420(planes, rotation, output);
+        return 0;
+    }
+    if (data != nullptr && size >= 1 && data[0] == 'K') {
+        std::array<AndroidPlatform::InputEvent, 8> events{};
+        const std::size_t count = AndroidPlatform::textToInputEvents({reinterpret_cast<const char*>(data + 1), size - 1}, events);
+        for (std::size_t index = 0; index < count; ++index) {  // whole characters, nothing unprintable
+            if (events[index].textLength == 0 || events[index].textLength > events[index].text.size()) __builtin_trap();
+            if (static_cast<unsigned char>(events[index].text[0]) < 0x20) __builtin_trap();
         }
         return 0;
     }

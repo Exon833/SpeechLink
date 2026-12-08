@@ -44,6 +44,17 @@ int videoBitrateKilobitsPerSecond(const VideoQuality& quality);
 // Camera pictures (YUYV, 4:2:2) to I420 at the output frame's size (scaled by nearest pixel).
 void convertYuyvToI420(const std::uint8_t* yuyv, int sourceWidth, int sourceHeight, int sourceBytesPerLine,
                        VideoFrameI420& output);
+// One camera picture as Android delivers it (YUV_420_888): a brightness plane and two quarter-size colour
+// planes, each with its own row stride; the colour planes may be interleaved (pixel stride 2).
+struct CameraPlanes {
+    int width = 0, height = 0;  // as the sensor delivers it
+    std::span<const std::uint8_t> luma, chromaBlue, chromaRed;
+    int lumaRowStride = 0, chromaRowStride = 0, chromaPixelStride = 0;
+};
+// Turns the picture clockwise by rotationDegrees (0, 90, 180 or 270) so it stands upright, then fills the
+// whole output frame (its size is kept) with the middle of it, scaled by nearest pixel. Returns false, and
+// leaves the output alone, if the strides would reach past the end of a plane.
+bool convertCameraPlanesToI420(const CameraPlanes& source, int rotationDegrees, VideoFrameI420& output);
 // I420 to RGB at the same size, for showing the own camera preview.
 void convertI420ToRgb(const VideoFrameI420& frame, RgbImage& output);
 

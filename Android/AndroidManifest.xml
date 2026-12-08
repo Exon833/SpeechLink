@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SpeechLink for Android. SPDX-License-Identifier: GPL-3.0-or-later
+     The minimum and target SDK versions are given to aapt2 by Android/build-apk.sh. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.speechlink">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Android 17+: calls to other devices on the same network (Wi-Fi) need this as well. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" /> <!-- loudspeaker or headset for calls -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-feature android:name="android.hardware.microphone" android:required="true" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+
+    <!-- No backups: the debug log names the addresses of the people called. -->
+    <application android:label="SpeechLink" android:hasCode="true" android:allowBackup="false"
+                 android:extractNativeLibs="false" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        <activity android:name=".SpeechLinkActivity" android:exported="true" android:launchMode="singleTask"
+                  android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
+                  android:windowSoftInputMode="adjustNothing|stateHidden">
+            <meta-data android:name="android.app.lib_name" android:value="speechlink" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service android:name=".CallService" android:exported="false" android:foregroundServiceType="microphone|camera" />
+    </application>
+</manifest>

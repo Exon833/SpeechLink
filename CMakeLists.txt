@@ -2,7 +2,7 @@
 # Copyright (C) 2026 SpeechLink contributors. Licensed under GPL-3.0-or-later (see LICENSE).
 
 cmake_minimum_required(VERSION 3.20)
-project(SpeechLink VERSION 1.0.0 LANGUAGES CXX)
+project(SpeechLink VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,21 +13,38 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(SPEECHLINK_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(SPEECHLINK_FUZZ "Build the libFuzzer packet parser harness (needs clang)" OFF)
 
+# Android (arm64-v8a): built by Android/build-apk.sh with the NDK; libsodium, Opus and libvpx come from
+# Android/build-dependencies.sh (PKG_CONFIG_LIBDIR points there). Sound, camera and window use Android's
+# own libraries instead of PortAudio/PulseAudio, Video4Linux2 and X11.
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium>=1.0.22)
 pkg_check_modules(OPUS REQUIRED IMPORTED_TARGET opus)
-pkg_check_modules(PORTAUDIO REQUIRED IMPORTED_TARGET portaudio-2.0)
-pkg_check_modules(PULSE REQUIRED IMPORTED_TARGET libpulse libpulse-simple)  # listing and recording named microphones
-pkg_check_modules(VPX REQUIRED IMPORTED_TARGET vpx)  # VP8 video codec (cameras are read directly through Video4Linux2)
-pkg_check_modules(XLIB REQUIRED IMPORTED_TARGET x11)
+pkg_check_modules(VPX REQUIRED IMPORTED_TARGET vpx)  # VP8 video codec
+if(ANDROID)
+    set(PLATFORM_CORE_SOURCES Audio/AndroidAudio.cpp Video/AndroidCamera.cpp Android/AndroidPlatform.cpp)
+    set(PLATFORM_CORE_LIBRARIES aaudio camera2ndk mediandk android log native_app_glue)
+    set(PLATFORM_WINDOW_SOURCES UI/WindowAndroid.cpp)
+    add_library(native_app_glue STATIC ${ANDROID_NDK}/sources/android/native_app_glue/android_native_app_glue.c)
+    target_include_directories(native_app_glue PUBLIC ${ANDROID_NDK}/sources/android/native_app_glue)
+else()
+    pkg_check_modules(PORTAUDIO REQUIRED IMPORTED_TARGET portaudio-2.0)
+    pkg_check_modules(PULSE REQUIRED IMPORTED_TARGET libpulse libpulse-simple)  # listing and recording named microphones
+    pkg_check_modules(XLIB REQUIRED IMPORTED_TARGET x11)
+    set(PLATFORM_CORE_SOURCES Audio/AudioDevice.cpp Audio/MicrophoneSources.cpp Video/CameraCapture.cpp)  # cameras: Video4Linux2
+    set(PLATFORM_CORE_LIBRARIES PkgConfig::PORTAUDIO PkgConfig::PULSE)
+    set(PLATFORM_WINDOW_SOURCES UI/WindowX11.cpp)
+endif()
 find_package(Threads REQUIRED)
 
 # Debugging always stays on: debug symbols, assertions kept (no NDEBUG), all warnings are errors.
 set(SPEECHLINK_COMPILE_FLAGS -O2 -g -UNDEBUG -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror
-    -fstack-protector-strong -fstack-clash-protection -D_GLIBCXX_ASSERTIONS)
+    -fstack-protector-strong -fstack-clash-protection -D_GLIBCXX_ASSERTIONS
+    -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE)  # the same checks for LLVM's libc++ (Android)
 set(SPEECHLINK_LINK_FLAGS -pie -Wl,-z,relro,-z,now,-z,noexecstack)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     list(APPEND SPEECHLINK_COMPILE_FLAGS -fcf-protection)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+    list(APPEND SPEECHLINK_COMPILE_FLAGS -mbranch-protection=standard)  # arm64's counterpart (PAC and BTI)
 endif()
 if(SPEECHLINK_FUZZ)
     list(APPEND SPEECHLINK_COMPILE_FLAGS -fsanitize=fuzzer-no-link)  # coverage feedback from the library too
@@ -35,7 +52,7 @@ endif()
 if(SPEECHLINK_SANITIZE OR SPEECHLINK_FUZZ)
     list(APPEND SPEECHLINK_COMPILE_FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer)
     list(APPEND SPEECHLINK_LINK_FLAGS -fsanitize=address,undefined)
-else()
+elseif(NOT ANDROID)  # the NDK already sets _FORTIFY_SOURCE=2, bionic's level
     list(APPEND SPEECHLINK_COMPILE_FLAGS -D_FORTIFY_SOURCE=3) # conflicts with ASan, so only without it
 endif()
 
@@ -64,23 +81,29 @@ add_library(speechlink_core STATIC
     Network/CallSessionSharing.cpp
     Network/CallSessionVideo.cpp
     Network/VideoTransport.cpp
-    Video/CameraCapture.cpp
     Video/VideoCodec.cpp
-    Audio/AudioDevice.cpp
-    Audio/MicrophoneSources.cpp
     Audio/VoiceCodec.cpp
     UI/FontRenderer.cpp
+    Android/AndroidInputText.cpp  # plain C++, checked by the self-test on both platforms
+    ${PLATFORM_CORE_SOURCES}
     ${EMBEDDED_FONT_SOURCE})
 target_include_directories(speechlink_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(speechlink_core PUBLIC ${SPEECHLINK_COMPILE_FLAGS})
 target_link_options(speechlink_core PUBLIC ${SPEECHLINK_LINK_FLAGS})
 target_link_libraries(speechlink_core PUBLIC
-    PkgConfig::SODIUM PkgConfig::OPUS PkgConfig::PORTAUDIO PkgConfig::PULSE PkgConfig::VPX Threads::Threads)
+    PkgConfig::SODIUM PkgConfig::OPUS PkgConfig::VPX ${PLATFORM_CORE_LIBRARIES} Threads::Threads)
 
-add_executable(speechlink Main/Main.cpp UI/Window.cpp UI/Widgets.cpp)
-target_link_libraries(speechlink PRIVATE speechlink_core PkgConfig::XLIB)
-install(TARGETS speechlink RUNTIME DESTINATION bin)
-install(FILES LICENSE UI/Fonts/OFL.txt DESTINATION share/doc/speechlink)
+if(ANDROID)
+    # libspeechlink.so, started by Android's NativeActivity (see Android/AndroidManifest.xml).
+    add_library(speechlink SHARED Main/Main.cpp UI/Window.cpp ${PLATFORM_WINDOW_SOURCES} UI/Widgets.cpp)
+    target_link_libraries(speechlink PRIVATE speechlink_core)
+    target_link_options(speechlink PRIVATE -u ANativeActivity_onCreate)  # keeps the glue's entry point
+else()
+    add_executable(speechlink Main/Main.cpp UI/Window.cpp ${PLATFORM_WINDOW_SOURCES} UI/Widgets.cpp)
+    target_link_libraries(speechlink PRIVATE speechlink_core PkgConfig::XLIB)
+    install(TARGETS speechlink RUNTIME DESTINATION bin)
+    install(FILES LICENSE UI/Fonts/OFL.txt DESTINATION share/doc/speechlink)
+endif()
 
 enable_testing()
 add_executable(speechlink_selftest Tests/SelfTest.cpp)

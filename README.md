@@ -1,6 +1,7 @@
 # SpeechLink
 
-End-to-end encrypted voice calls between computers, with no server in the middle and no account.
+End-to-end encrypted voice and video calls between Linux computers and Android phones, with no server in
+the middle and no account. Both have exactly the same features and call each other directly.
 One person **hosts** a call, up to 15 others **join** it with the host's address and a shared password.
 
 Free software under the **GNU General Public License v3 or later** (see [LICENSE](LICENSE)).
@@ -44,14 +45,15 @@ What the password cannot protect against, by design:
   hearing the default.
 - The owner sees "Someone is listening to your: ..." whenever one of their other microphones is in use,
   and unticking the box stops it at once for everyone.
-- Microphones are listed through PulseAudio or PipeWire. Monitor sources (recordings of what the speakers
-  play) are never offered.
+- Microphones are listed through PulseAudio or PipeWire (Linux) or Android's audio manager. Monitor sources
+  (recordings of what the speakers play) are never offered; on Android only real microphones are (built-in,
+  headset, USB, Bluetooth, line input), never "remote submix", echo-reference, phone-line or radio inputs.
 - An observer of the network traffic can see that an extra microphone stream is being sent (more packets
   per second), but not what is said or which microphone it is.
 
 ## Camera
 
-- Tick **Camera on** in the camera panel (right). The camera is opened only while the box is ticked and
+- Tick **Camera on** in the camera panel (right; on a phone, below the people in the call). The camera is opened only while the box is ticked and
   you are in a call; your own picture shows as a preview, with a red frame while it is on.
 - Next to each person, tick **May see my camera** for the people who may watch you. Nobody else can.
   These choices are tied to that exact person: someone who joins later with the same number is not allowed.
@@ -105,10 +107,49 @@ CXX=clang++ cmake -S . -B build-fuzz -DSPEECHLINK_FUZZ=ON && cmake --build build
 mkdir -p build-fuzz/corpus && ./build-fuzz/speechlink_fuzz build-fuzz/corpus Tests/FuzzSeeds -max_total_time=600
 ```
 
+## Android
+
+The app is the same C++ program: it draws its own screen (no Android UI toolkit), uses AAudio for sound,
+the NDK camera API for cameras and a small Java activity (`Android/Java`) only for the on-screen keyboard,
+permissions, the microphone list and a "call in progress" notification that keeps a call going in the
+background. Android 9 or newer, 64-bit ARM (arm64-v8a).
+
+Building needs the Android command-line tools with platform 37, build-tools 36.0.0, NDK 28.2 and a JDK 17+
+(`ANDROID_HOME`, `ANDROID_NDK_HOME`, `JAVA_HOME` choose them; the defaults are under `~/Android`), plus the
+source tarballs of libsodium 1.0.22, Opus 1.6.1 and libvpx 1.17.0 in one folder:
+
+```bash
+curl -LO https://download.libsodium.org/libsodium/releases/libsodium-1.0.22.tar.gz
+curl -LO https://download.libsodium.org/libsodium/releases/libsodium-1.0.22.tar.gz.minisig  # minisign -Vm ... -P RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3
+curl -LO https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
+curl -L -o libvpx-1.17.0.tar.gz https://github.com/webmproject/libvpx/archive/refs/tags/v1.17.0.tar.gz
+```
+
+```bash
+Android/build-dependencies.sh <folder with the tarballs>   # checks their SHA-256, builds them for arm64
+Android/build-apk.sh                                        # build-android/SpeechLink.apk
+adb install -r build-android/SpeechLink.apk
+```
+
+The APK is signed with `~/.android/debug.keystore` (made if missing; never part of the repository); set
+`SPEECHLINK_KEYSTORE` and `SPEECHLINK_KEYSTORE_PASSWORD` to sign with your own key. The self-test runs on
+the phone as a plain program:
+
+```bash
+adb push build-android/native/speechlink_selftest /data/local/tmp/
+adb shell /data/local/tmp/speechlink_selftest
+```
+
+On first start Android asks for the microphone, notifications and (Android 17) "nearby devices", which
+is what Android calls talking to other devices on your network; the camera is asked for when you first
+turn it on. The screen scrolls by dragging; tapping a text field opens the keyboard, which is told that the
+password field is a password, so it neither suggests nor learns it. The debug log goes to logcat (tag
+`SpeechLink`) and to the app's private storage.
+
 ## Use
 
 1. **Host:** choose *Host a call*, keep or change the port (default 47800), type a password of at least
-   10 characters, press *Start hosting*. Tell the others your address and the password, ideally in person.
+   12 characters, press *Start hosting*. Tell the others your address and the password, ideally in person.
 2. **Join:** choose *Join a call*, type the host's address and port and the same password, press *Join*.
    Checking the password takes about a second on each side (that is Argon2id doing its job).
 3. Compare the check code with the host by voice.
@@ -122,9 +163,10 @@ On a home network it works as is. If a firewall is active, allow the UDP port on
 |---|---|
 | `Crypto/` | Password handshake (CPace + X-Wing + key schedule) and the encrypted packet channel |
 | `Network/` | UDP socket, the call session (participants, joins, throttling), names and microphone choices |
-| `Video/` | Camera capture (Video4Linux2) and the VP8 video codec (libvpx) |
-| `Audio/` | Microphone/speaker (PortAudio), named microphones (PulseAudio/PipeWire) and the Opus codec |
-| `UI/` | The window and widgets, and a small TrueType renderer for the bundled JetBrains Mono font (`UI/Fonts/`) |
+| `Video/` | Camera capture (Video4Linux2; `AndroidCamera.cpp`: Camera2) and the VP8 video codec (libvpx) |
+| `Audio/` | Microphone/speaker (PortAudio), named microphones (PulseAudio/PipeWire), `AndroidAudio.cpp` (AAudio) and the Opus codec |
+| `UI/` | Drawing and widgets, the window (`WindowX11.cpp`, `WindowAndroid.cpp`), and a small TrueType renderer for the bundled JetBrains Mono font (`UI/Fonts/`) |
+| `Android/` | Android entry point and Java glue, manifest, and the dependency and APK build scripts |
 | `Functions/` | Call threads and mixing, secure memory, debug log |
 | `Main/` | Program entry and screen layout |
 | `Tests/` | Self-test and fuzzing harness |
@@ -132,7 +174,9 @@ On a home network it works as is. If a firewall is active, allow the UDP port on
 
 ## Known limitations
 
-- Linux only (X11, or XWayland on Wayland desktops).
-- Uses the microphone and speaker chosen in your desktop's sound settings (through PipeWire or PulseAudio when available).
+- Linux needs X11 (or XWayland on Wayland desktops); Android needs a 64-bit ARM phone with Android 9 or newer.
+- Uses the microphone and speaker chosen in your desktop's sound settings (through PipeWire or PulseAudio when
+  available). On a phone, calls play on the loudspeaker, or on a headset when one is connected.
+- The Android app has no icon of its own yet (Android shows its default one): the project does not generate artwork.
 - No automatic NAT traversal: that would need a third-party server that learns who calls whom.
 - The ClientHello is 1282 bytes, which can be fragmented on unusual networks with an MTU below about 1310 bytes.

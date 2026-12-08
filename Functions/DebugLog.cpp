@@ -9,6 +9,9 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 namespace {
 
@@ -51,6 +54,10 @@ void writeLogLine(LogLevel level, std::string_view message) {
     std::lock_guard lock(logMutex);
     static std::FILE* logFile = openLogFile();
     std::fputs(line.c_str(), stderr);
+#ifdef __ANDROID__
+    static constexpr int logcatPriority[] = {ANDROID_LOG_DEBUG, ANDROID_LOG_INFO, ANDROID_LOG_WARN, ANDROID_LOG_ERROR};
+    __android_log_write(logcatPriority[static_cast<int>(level)], "SpeechLink", line.c_str());
+#endif
     if (logFile != nullptr) {
         std::fputs(line.c_str(), logFile);
         std::fflush(logFile);

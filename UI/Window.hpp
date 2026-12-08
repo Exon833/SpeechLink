@@ -1,7 +1,9 @@
-// SpeechLink - the program window: Xlib for the window and input, everything else drawn by this program.
+// SpeechLink - the program window: everything is drawn by this program into its own pixel buffer.
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Xlib headers stay inside Window.cpp: they define macros such as None, Success and Bool
+// Drawing is shared (Window.cpp); showing the picture and reading input is per platform:
+// WindowX11.cpp (Xlib) on Linux, WindowAndroid.cpp (ANativeWindow, touch, on-screen keyboard) on Android.
+// Xlib headers stay inside WindowX11.cpp: they define macros such as None, Success and Bool
 // that would break ordinary C++ code elsewhere.
 #pragma once
 
@@ -19,6 +21,15 @@ struct ScreenRectangle {
     }
 };
 
+#ifdef __ANDROID__
+constexpr bool windowUsesTouchScreen = true;  // taps instead of a mouse, an on-screen keyboard
+#else
+constexpr bool windowUsesTouchScreen = false;
+#endif
+
+// Which on-screen keyboard a focused text field needs (ignored with a real keyboard).
+enum class TextInputKind { None, Text, Number, Password };
+
 enum class UiColor { Background, Panel, Border, Text, DimText, Accent, AccentText, Danger, DangerText, Positive, Field, Meter, Count };
 
 // Everything the user did since the previous frame. Typed text can be password characters, so it
@@ -35,12 +46,13 @@ struct UserInput {
     std::array<char, 256> typedBytes{};
     std::size_t typedLength = 0;
     int backspaceCount = 0;
-    int scrollSteps = 0;  // mouse wheel: negative = up, positive = down
+    int scrollSteps = 0;  // mouse wheel: negative = up, positive = down (touch screens scroll the page instead)
     bool tabPressed = false, enterPressed = false, closeRequested = false;
 };
 
 class AppWindow {
 public:
+    // Linux: a fixed window of this size. Android: the whole screen; width and height are ignored.
     AppWindow(int width, int height, const char* title);  // throws std::runtime_error without a display
     ~AppWindow();
     AppWindow(const AppWindow&) = delete;
@@ -62,10 +74,18 @@ public:
     int fontAscent() const;
     int lineHeight() const;
 
+    // All coordinates above are layout units. A phone screen is scaled so layoutWidth units fill its
+    // width (sharp: the font is rendered at the real size); on Linux one unit is one pixel.
+    bool isPortrait() const;
+    void setLayoutWidth(int layoutWidth);
+    // Touch screens: a page taller than the screen scrolls by dragging. Linux windows have a fixed size.
+    void setContentHeight(int layoutHeight);
+    void setTextInput(TextInputKind kind);  // shows or hides the on-screen keyboard (touch screens)
+    void setCallInProgress(bool inCall);    // Android: keeps the call (microphone, camera) running in the background
+
+    struct State;  // defined in UI/WindowState.hpp, shared by the drawing code and the platform backends
+
 private:
-    struct XlibState;
-    void createWindow(int width, int height, const char* title);
     void paintEllipse(const ScreenRectangle& area, UiColor color, bool outlineOnly);
-    void releaseXResources();
-    std::unique_ptr<XlibState> xlib;
+    std::unique_ptr<State> state;
 };

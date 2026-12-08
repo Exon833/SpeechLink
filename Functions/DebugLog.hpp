@@ -3,6 +3,8 @@
 // Every message goes to stderr and to $XDG_STATE_HOME/speechlink/speechlink.log
 // (default ~/.local/state/speechlink/speechlink.log), so problems are captured even
 // when the program is started from a desktop launcher or AppImage without a terminal.
+// On Android every message also goes to logcat (tag SpeechLink), and the file is in the app's private
+// storage (files/speechlink/speechlink.log; android_main points XDG_STATE_HOME there).
 //
 // Secrets are kept in SecureBuffer, which has no std::formatter, so trying to log a key
 // or a password is a compile error instead of a leak.

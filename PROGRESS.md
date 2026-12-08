@@ -132,6 +132,63 @@ one camera watched at a time; the sender chooses resolution and frame rate; wide
       Actions (libsodium 1.0.22 from source there, as distributions ship older versions)
 - [ ] Interactive GUI click-through by a human (see above)
 
+## 2026-12-08: Android app
+
+**Request:** an Android version with exactly the same features as Linux (rule: both platforms always match),
+tested on a phone (Android 17, arm64) and calling the Linux app.
+
+- [x] Toolchain: SDK platform 37, build-tools 36.0.0, NDK 28.2 (sdkmanager-verified); libsodium 1.0.22 (minisign
+      signature checked), Opus 1.6.1 (Xiph SHA-256), libvpx 1.17.0 (archive commit = official tag) cross-compiled
+      by Android/build-dependencies.sh with pinned SHA-256; APK by Android/build-apk.sh (CMake + NDK, javac, d8,
+      aapt2, jar, zipalign -P 16, apksigner; no Gradle)
+- [x] Window: drawing split from the platform (UI/Window.cpp shared, UI/WindowX11.cpp, UI/WindowAndroid.cpp).
+      Layout units are scaled to the screen with the font rendered at the real size (sharp); portrait screens
+      show the same controls as one page (camera panel under the people), dragged to scroll, tap = click;
+      drawing stays clear of status bar, navigation bar and keyboard (window insets)
+- [x] Keyboard: invisible Java view with an InputConnection (password field marked as password, no
+      suggestions or learning); composing text replaced via backspaces; key events from hardware keyboards
+      and `adb input`; batches keep backspace/text/focus order; focusable only while a field wants typing
+- [x] Audio: AAudio (voice-communication preset and usage); microphones listed via AudioManager (real
+      microphones only, never remote submix / echo reference / telephony / tuners); extra microphones opened
+      by device id; streams reopened when Android reroutes them (call start, headset)
+- [x] Camera: NDK Camera2 + AImageReader YUV_420_888; `convertCameraPlanesToI420` turns pictures upright
+      (sensor and screen rotation), crops to fill, validates every stride; frame rate limited to the choice;
+      permission asked when the camera is first turned on
+- [x] Android glue: permissions (microphone, notifications, Android 17 local network, camera on demand);
+      foreground service while in a call (microphone, and camera once allowed); call audio on loudspeaker
+      or headset; debug log to logcat + private file; no backups
+- [x] Found on the phone and fixed in shared code: libc++ formats a `char[N]` with all N bytes, so every
+      address text carried NUL bytes (fixed with `std::string_view`); a stale picture of someone who left
+      stayed in the camera area (now only shown while watching someone); README said 10-character passwords
+- [x] Self-test: 141 checks on Linux (also clean under ASan/UBSan/LSan), 139 + 1 skip on the phone (microphone
+      listing needs the Java activity, checked in a real call instead); new checks for camera planes, keyboard
+      text (incl. broken UTF-8), address text. Fuzzer: new camera-plane and keyboard-text modes; 4 x 10 min +
+      4 x 3 min (about 1.07 million inputs, 1585 edges) without findings
+- [x] Independent security review of the Android code: no critical/high. Fixed: taps through other apps'
+      overlays ignored (tapjacking of consents); call service and audio mode reset in onDestroy; app hidden
+      in Recents (screenshots still allowed, as on Linux); keyboard view excluded from autofill and content
+      capture; teardown races (app pointer, JNI globals) under a shared mutex; JNI local-reference leaks;
+      broken UTF-8 never reaches a field; touch coordinates clamped; debug keystore 0600 and its password
+      passed by environment, never on a command line. Kept on purpose: full debug log in logcat (debugging
+      always on; only adb/system can read it), microphone product names shared only after opt-in (as on Linux),
+      SHA-256 pins instead of signature checks at build time (stricter)
+- [x] Found while testing teardown: Android may start a new activity before the old one has closed; the old
+      glue thread then used the new activity (its window and close flag) and never finished. Each glue thread
+      now keeps to its own activity; the old call ends and the service stops within a second
+- [x] Real calls over Wi-Fi between this PC (CallWorker test peer, muted, test picture) and the phone, both
+      directions: check codes and video codes equal on both screens; phone mic levels and its 2 microphones
+      seen on Linux; Linux chose the phone's back microphone and the phone chose the PC's USB audio interface; Linux
+      test picture shown on the phone; phone back camera (user consented) received on Linux at 320x240;
+      call continues in the background (foreground service, real mic levels); hang up stops the service;
+      speaker reopened when the call's audio route switched (AAUDIO_ERROR_DISCONNECTED, found when hosting)
+
+**Not verified / left**
+- [ ] The private log file on the phone (the app is not debuggable, so `run-as` cannot read it; logcat works)
+- [ ] Front camera and a turned (landscape) phone: only the back camera in portrait was tried
+- [ ] Linux window pixel-identical after the drawing split: reasoned (scale 1 maps every coordinate to itself),
+      not compared with screenshots (no Xvfb/xwd on this machine)
+- [ ] App icon: none yet (Android's default); the project does not generate artwork
+
 ## 2026-12-07 (evening): visual inspection of every screen state
 - [x] Screenshots of idle host/join, form errors, connecting, ending, in-call host/joiner, long names,
       15 participants, paused joins (scratch preview with fake data + two real instances on 127.0.0.1)

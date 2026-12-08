@@ -57,6 +57,57 @@ void convertYuyvToI420(const std::uint8_t* yuyv, int sourceWidth, int sourceHeig
     }
 }
 
+bool convertCameraPlanesToI420(const CameraPlanes& source, int rotationDegrees, VideoFrameI420& output) {
+    const auto planeHolds = [](std::span<const std::uint8_t> plane, int rows, int rowStride, int columns, int pixelStride) {
+        // Last byte read: (rows - 1) * rowStride + (columns - 1) * pixelStride.
+        return rows > 0 && columns > 0 && rowStride > 0 && pixelStride > 0 &&
+               static_cast<std::int64_t>(rows - 1) * rowStride + static_cast<std::int64_t>(columns - 1) * pixelStride <
+                   static_cast<std::int64_t>(plane.size());
+    };
+    const int width = source.width, height = source.height;
+    const int chromaWidth = (width + 1) / 2, chromaHeight = (height + 1) / 2;
+    const auto outputBytes = static_cast<std::size_t>(output.width) * static_cast<std::size_t>(output.height) +
+                             2 * static_cast<std::size_t>(output.width / 2) * static_cast<std::size_t>(output.height / 2);
+    if (width < 2 || height < 2 || output.width < 2 || output.height < 2 || output.planes.size() < outputBytes || source.chromaPixelStride > 4 ||
+        !planeHolds(source.luma, height, source.lumaRowStride, width, 1) ||
+        !planeHolds(source.chromaBlue, chromaHeight, source.chromaRowStride, chromaWidth, source.chromaPixelStride) ||
+        !planeHolds(source.chromaRed, chromaHeight, source.chromaRowStride, chromaWidth, source.chromaPixelStride) ||
+        (rotationDegrees != 0 && rotationDegrees != 90 && rotationDegrees != 180 && rotationDegrees != 270)) {
+        return false;
+    }
+    const bool sideways = rotationDegrees == 90 || rotationDegrees == 270;
+    const int uprightWidth = sideways ? height : width, uprightHeight = sideways ? width : height;
+    // The largest part of the upright picture with the output's proportions, centred.
+    const bool uprightIsWider = static_cast<std::int64_t>(uprightWidth) * output.height > static_cast<std::int64_t>(uprightHeight) * output.width;
+    const int cropWidth = uprightIsWider ? static_cast<int>(static_cast<std::int64_t>(uprightHeight) * output.width / output.height) : uprightWidth;
+    const int cropHeight = uprightIsWider ? uprightHeight : static_cast<int>(static_cast<std::int64_t>(uprightWidth) * output.height / output.width);
+    const int cropLeft = (uprightWidth - cropWidth) / 2, cropTop = (uprightHeight - cropHeight) / 2;
+    // Output pixel -> upright picture -> the sensor's pixel.
+    const auto sensorPosition = [&](int x, int y, int& sensorX, int& sensorY) {
+        const int uprightX = cropLeft + x * cropWidth / output.width, uprightY = cropTop + y * cropHeight / output.height;
+        switch (rotationDegrees) {
+            case 90: sensorX = uprightY; sensorY = height - 1 - uprightX; break;
+            case 180: sensorX = width - 1 - uprightX; sensorY = height - 1 - uprightY; break;
+            case 270: sensorX = width - 1 - uprightY; sensorY = uprightX; break;
+            default: sensorX = uprightX; sensorY = uprightY; break;
+        }
+    };
+    for (int y = 0; y < output.height; ++y) {
+        for (int x = 0; x < output.width; ++x) {
+            int sensorX = 0, sensorY = 0;
+            sensorPosition(x, y, sensorX, sensorY);
+            output.luma()[y * output.width + x] = source.luma[static_cast<std::size_t>(sensorY * source.lumaRowStride + sensorX)];
+            if ((x % 2) == 0 && (y % 2) == 0 && x / 2 < output.width / 2 && y / 2 < output.height / 2) {
+                const auto chromaOffset = static_cast<std::size_t>((sensorY / 2) * source.chromaRowStride + (sensorX / 2) * source.chromaPixelStride);
+                const int chromaIndex = (y / 2) * (output.width / 2) + x / 2;
+                output.chromaBlue()[chromaIndex] = source.chromaBlue[chromaOffset];
+                output.chromaRed()[chromaIndex] = source.chromaRed[chromaOffset];
+            }
+        }
+    }
+    return true;
+}
+
 void convertI420ToRgb(const VideoFrameI420& frame, RgbImage& output) {
     output.width = frame.width;
     output.height = frame.height;

@@ -8,12 +8,17 @@
 #include "Functions/CallWorker.hpp"
 #include "Functions/DebugLog.hpp"
 #include "UI/Widgets.hpp"
+#ifdef __ANDROID__
+#include "Android/AndroidPlatform.hpp"
+#include <android_native_app_glue.h>
+#endif
 
 #include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
+#include <limits>
 #include <optional>
 
 namespace {
@@ -23,8 +28,11 @@ constexpr int windowWidth = 980;    // plus the camera panel on the right
 constexpr int windowHeight = 780;
 constexpr int margin = 20;
 constexpr int contentWidth = controlsWidth - 2 * margin;
-constexpr int cameraPanelX = controlsWidth + margin;
-constexpr int cameraPanelWidth = windowWidth - cameraPanelX - margin;
+// A portrait (phone) screen shows the same controls as one scrolling page, controlsWidth wide:
+// the camera panel goes below the participants instead of beside them.
+struct CameraPanelPlace {
+    int x, top, width;
+};
 constexpr int participantRowHeight = 98;
 constexpr int participantRowStep = 104;
 constexpr char defaultPort[] = "47800";
@@ -35,7 +43,7 @@ struct ScreenState {
     bool hostMode = true;
     bool muted = false;
     bool allowMicrophoneChoice = false;  // consent, off by default
-    int focusedFieldId = NameField;
+    int focusedFieldId = windowUsesTouchScreen ? 0 : NameField;  // 0 = none: no keyboard pops up at start
     std::size_t participantScrollOffset = 0;  // first participant row shown, changed with the mouse wheel
     // Camera settings (sent to the call worker every frame).
     bool cameraOn = false;
@@ -156,18 +164,20 @@ void drawParticipantRow(UiFrame& frame, int y, const ParticipantInfo& participan
 }
 
 // The right column: the camera being watched, the own camera and its settings.
-void drawCameraPanel(UiFrame& frame, ScreenState& state, const CallStatusSnapshot& status) {
+// Returns the y position below the panel.
+int drawCameraPanel(UiFrame& frame, ScreenState& state, const CallStatusSnapshot& status, const CameraPanelPlace& place) {
     AppWindow& window = frame.window;
-    const int x = cameraPanelX;
-    window.drawText(x, 34, "Camera", UiColor::Text);
-    const ScreenRectangle watchedArea{x, 56, cameraPanelWidth, cameraPanelWidth * 3 / 4};
+    const int x = place.x, cameraPanelWidth = place.width;
+    window.drawText(x, place.top + 34, "Camera", UiColor::Text);
+    const ScreenRectangle watchedArea{x, place.top + 56, cameraPanelWidth, cameraPanelWidth * 3 / 4};
     window.fillRectangle(watchedArea, UiColor::Field);
     window.outlineRectangle(watchedArea, UiColor::Border);
     std::string watchedName;
+    bool watchingSomeone = false;
     for (const ParticipantInfo& participant : status.participants) {
-        if (participant.watchingThem) watchedName = participant.name;
+        if (participant.watchingThem) watchedName = participant.name, watchingSomeone = true;
     }
-    if (status.watchedCamera) {
+    if (status.watchedCamera && watchingSomeone) {  // never the last picture of someone who has left
         window.drawImage({watchedArea.x + 1, watchedArea.y + 1, watchedArea.width - 2, watchedArea.height - 2}, *status.watchedCamera);
     } else {
         drawWrappedText(window, watchedArea.x + 16, watchedArea.y + watchedArea.height / 2 - 20, watchedArea.width - 32,
@@ -212,7 +222,7 @@ void drawCameraPanel(UiFrame& frame, ScreenState& state, const CallStatusSnapsho
     drawWrappedText(window, controlsX, y + 122, settingsWidth, cameraState,
                     !status.cameraMessage.empty() ? UiColor::DangerText : state.cameraOn ? UiColor::Positive : UiColor::DimText);
     y += 166;
-    drawWrappedText(window, x, y, cameraPanelWidth,
+    return drawWrappedText(window, x, y, cameraPanelWidth,
                     "Only people you tick \"May see my camera\" can watch it, and only while it is on. Video is encrypted "
                     "between the two of you: the host relays it but cannot see it. To rule out a host in the middle, "
                     "compare the green video code with that person, ideally in person or over another channel.",
@@ -222,6 +232,10 @@ void drawCameraPanel(UiFrame& frame, ScreenState& state, const CallStatusSnapsho
 void drawScreen(AppWindow& window, const UserInput& input, ScreenState& state, CallWorker& worker) {
     const CallStatusSnapshot status = worker.snapshot();
     const bool formEnabled = status.phase == CallPhase::Idle;
+    const bool onePage = window.isPortrait();
+    window.setLayoutWidth(onePage ? controlsWidth : windowWidth);
+    window.setCallInProgress(status.phase != CallPhase::Idle);
+    if (windowUsesTouchScreen && input.mouseClicked) state.focusedFieldId = 0;  // a tap outside the fields closes the keyboard
     UiFrame frame{window, input, state.focusedFieldId};
     if (formEnabled && input.tabPressed) moveFocusToNextField(state);
 
@@ -305,9 +319,9 @@ void drawScreen(AppWindow& window, const UserInput& input, ScreenState& state, C
                                        : std::string("In the call (compare the host's check code out loud)"),
                         UiColor::DimText);
         y += 24;
-        // Rows are 52 px tall with 6 px between them. When not everyone fits, one line is kept free for the
-        // scroll hint and the mouse wheel moves through the list, so every person can be reached.
-        const int listBottom = windowHeight - 30;
+        // When not everyone fits, one line is kept free for the scroll hint and the mouse wheel moves through
+        // the list, so every person can be reached. On one scrolling page every row is shown.
+        const int listBottom = onePage ? std::numeric_limits<int>::max() / 2 : windowHeight - 30;
         const std::size_t total = status.participants.size();
         const auto rowsFitting = [&](int bottom) {
             return static_cast<std::size_t>(std::max(0, (bottom - y + participantRowStep - participantRowHeight) / participantRowStep));
@@ -329,8 +343,14 @@ void drawScreen(AppWindow& window, const UserInput& input, ScreenState& state, C
                             UiColor::DimText);
         }
     }
-    window.fillRectangle({controlsWidth, 20, 1, windowHeight - 40}, UiColor::Border);  // divides the two columns
-    drawCameraPanel(frame, state, status);
+    int pageBottom = windowHeight;
+    if (onePage) {
+        window.fillRectangle({margin, y + 8, contentWidth, 1}, UiColor::Border);
+        pageBottom = drawCameraPanel(frame, state, status, {margin, y + 8, contentWidth}) + 40;
+    } else {
+        window.fillRectangle({controlsWidth, 20, 1, windowHeight - 40}, UiColor::Border);  // divides the two columns
+        drawCameraPanel(frame, state, status, {controlsWidth + margin, 0, windowWidth - controlsWidth - 2 * margin});
+    }
     // The window's camera choices go to the call worker every frame (cheap, and always current).
     CameraSettings settings;
     settings.cameraOn = state.cameraOn;
@@ -339,13 +359,20 @@ void drawScreen(AppWindow& window, const UserInput& input, ScreenState& state, C
                         videoFrameRateChoices[state.frameRateIndex]};
     settings.allowedViewers = state.allowedViewers;
     worker.setCameraSettings(settings);
-    window.drawText(margin, windowHeight - 12, "Free software, GNU GPL v3 or later", UiColor::DimText);
+    window.drawText(margin, pageBottom - 12, "Free software, GNU GPL v3 or later", UiColor::DimText);
+    window.setContentHeight(pageBottom);
+    const bool typing = formEnabled && state.focusedFieldId != 0 && (!state.hostMode || state.focusedFieldId != HostAddressField);
+    window.setTextInput(!typing                                  ? TextInputKind::None
+                        : state.focusedFieldId == PasswordField ? TextInputKind::Password
+                        : state.focusedFieldId == PortField     ? TextInputKind::Number
+                                                                : TextInputKind::Text);
     window.endFrame();
 }
 
 }  // namespace
 
-int main() {
+// The whole program: run by main() on Linux and by android_main() on Android.
+int runSpeechLink() {
     if (!initializeSecureProcess()) return 1;
     try {
         AppWindow window(windowWidth, windowHeight, "SpeechLink");
@@ -371,3 +398,9 @@ int main() {
     logInfo("SpeechLink closed");
     return 0;
 }
+
+#ifdef __ANDROID__
+void android_main(android_app* app) { AndroidPlatform::runWithActivity(app, runSpeechLink); }
+#else
+int main() { return runSpeechLink(); }
+#endif

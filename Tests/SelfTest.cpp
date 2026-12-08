@@ -12,8 +12,12 @@
 #include "Video/VideoCodec.hpp"
 #include "Crypto/VideoEndToEnd.hpp"
 #include "Network/VideoTransport.hpp"
+#include "Network/UdpSocket.hpp"
+#include "Android/AndroidPlatform.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
+#include <cstring>
 #include <atomic>
 #include <optional>
 #include <cmath>
@@ -236,7 +240,7 @@ void testVoiceCodecConstantSize() {
     VoiceDecoder decoder;
     EncodedVoiceFrame encoded{};
     VoiceFrame silence{}, noise{}, loudTone{}, decoded{};
-    for (int sample = 0; sample < samplesPerVoiceFrame; ++sample) {
+    for (std::size_t sample = 0; sample < noise.size(); ++sample) {
         noise[sample] = static_cast<float>(randombytes_uniform(2001)) / 1000.0f - 1.0f;
         loudTone[sample] = 0.9f * std::sin(static_cast<float>(sample) * 0.1f);
     }
@@ -435,7 +439,8 @@ void testCallWorkersEndToEnd() {
     host.startHosting(port, passwordBuffer(password), "Host Person");
     check(waitUntil([&] { return host.snapshot().phase == CallPhase::InCall; }), "Worker: host reaches the call state");
     joiner.startJoining("localhost", port, passwordBuffer(password), "Joiner");
-    const bool joined = waitUntil([&] { return joiner.snapshot().phase == CallPhase::InCall; });
+    // Argon2id takes about a second per side on a phone, so joining may take a few seconds.
+    const bool joined = waitUntil([&] { return joiner.snapshot().phase == CallPhase::InCall; }, 8000);
     check(joined, "Worker: joiner connects (" + joiner.snapshot().message + ")");
     check(waitUntil([&] { return host.snapshot().participants.size() == 1; }), "Worker: host lists the joiner");
     // The joiner's list is filled in shortly after it reaches the call state, so wait for both.
@@ -508,7 +513,7 @@ void testCallMessages() {
 void testMicrophoneListing() {
     const auto sources = listMicrophoneSources(maximumSharedMicrophones);
     if (sources.empty()) {
-        std::printf("[SKIP] No PulseAudio/PipeWire server: microphone listing not checked\n");
+        std::printf("[SKIP] No microphone list (no PulseAudio/PipeWire server, or no Android activity): not checked\n");
         return;
     }
     const bool noMonitors = std::none_of(sources.begin(), sources.end(), [](const MicrophoneSource& source) {
@@ -834,6 +839,75 @@ void testHostCannotSeeVideo() {
           "E2E video: everyone stops cleanly");
 }
 
+// Plain code written for Android, checked on every platform: camera pictures, on-screen keyboard text,
+// and address text (libc++ formats a char array at its full length, NUL bytes included).
+void testPlatformConversions() {
+    // A 4x2 sensor picture whose brightness is 10 * row + column; colour planes interleaved (pixel stride 2).
+    std::vector<std::uint8_t> luma{0, 1, 2, 3, 10, 11, 12, 13}, colour{100, 200, 101, 201};
+    CameraPlanes planes;
+    planes.width = 4;
+    planes.height = 2;
+    planes.luma = luma;
+    planes.chromaBlue = std::span<const std::uint8_t>(colour).first(3);
+    planes.chromaRed = std::span<const std::uint8_t>(colour).subspan(1);
+    planes.lumaRowStride = 4;
+    planes.chromaRowStride = 4;
+    planes.chromaPixelStride = 2;
+    VideoFrameI420 upright;
+    upright.resize(2, 4);
+    const bool turned = convertCameraPlanesToI420(planes, 90, upright);
+    check(turned && std::vector<std::uint8_t>(upright.planes.begin(), upright.planes.begin() + 8) ==
+                        std::vector<std::uint8_t>{10, 0, 11, 1, 12, 2, 13, 3} &&
+              upright.chromaBlue()[0] == 100 && upright.chromaBlue()[1] == 101 && upright.chromaRed()[1] == 201,
+          "Camera: a sideways phone picture is turned upright (90 degrees), colours included");
+    const bool turnedBack = convertCameraPlanesToI420(planes, 270, upright);
+    check(turnedBack && upright.luma()[0] == 3 && upright.luma()[1] == 13 && upright.luma()[7] == 10,
+          "Camera: and the other way round (270 degrees)");
+    VideoFrameI420 square;
+    square.resize(2, 2);
+    check(convertCameraPlanesToI420(planes, 0, square) && square.luma()[0] == 1 && square.luma()[1] == 2 && square.luma()[2] == 11,
+          "Camera: a wider picture is cropped to its middle, not squeezed");
+    auto shortLuma = planes;
+    shortLuma.luma = std::span<const std::uint8_t>(luma).first(7);
+    auto wideStride = planes;
+    wideStride.lumaRowStride = 1000;  // the second row would start past the end
+    auto zeroStride = planes;
+    zeroStride.lumaRowStride = 0;
+    VideoFrameI420 untouched;
+    untouched.resize(2, 4);
+    check(!convertCameraPlanesToI420(shortLuma, 90, untouched) && !convertCameraPlanesToI420(wideStride, 0, untouched) &&
+              !convertCameraPlanesToI420(zeroStride, 0, untouched) && !convertCameraPlanesToI420(planes, 45, untouched) &&
+              std::all_of(untouched.planes.begin(), untouched.planes.end(), [](std::uint8_t value) { return value == 0; }),
+          "Camera: planes too small for their strides, or odd rotations, are refused without reading past them");
+
+    using AndroidPlatform::InputEvent;
+    std::array<InputEvent, 4> events{};
+    const std::string typed = std::string("ab\x07" "c\x7F") + "\xC3\xA9";  // a, b, BEL, c, DEL, e-acute
+    std::size_t count = AndroidPlatform::textToInputEvents(typed, events);
+    check(count == 1 && std::string_view(events[0].text.data(), events[0].textLength) == "abc\xC3\xA9",
+          "Keyboard text: control characters are dropped, the rest is kept");
+    const std::string euroAtEdge = std::string(47, 'x') + "\xE2\x82\xAC";
+    count = AndroidPlatform::textToInputEvents(euroAtEdge, events);
+    check(count == 2 && events[0].textLength == 47 && std::string_view(events[1].text.data(), events[1].textLength) == "\xE2\x82\xAC",
+          "Keyboard text: long text is split between characters, never inside one");
+    const std::string cutOff = "x\xE2\x82";
+    check(AndroidPlatform::textToInputEvents(cutOff, events) == 1 && events[0].textLength == 1 &&
+              AndroidPlatform::textToInputEvents(std::string(500, 'y'), std::span(events).first(2)) == 2,
+          "Keyboard text: a cut-off last character is dropped, and a full event list stops cleanly");
+    const std::string broken = std::string("a\xC3") + "\x01" + "b\x80\xFF" + "\xE2\x82" + "c";  // bad sequences around a, b, c
+    check(AndroidPlatform::textToInputEvents(broken, events) == 1 && std::string_view(events[0].text.data(), events[0].textLength) == "abc",
+          "Keyboard text: broken UTF-8 (missing continuation bytes, stray bytes) never passes, not even a hidden control byte");
+
+    PeerAddress address;
+    sockaddr_in ipv4{};
+    ipv4.sin_family = AF_INET;
+    ipv4.sin_port = htons(5000);
+    inet_pton(AF_INET, "127.0.0.1", &ipv4.sin_addr);
+    std::memcpy(&address.storage, &ipv4, sizeof ipv4);
+    address.length = sizeof ipv4;
+    check(address.toString() == "127.0.0.1:5000", "Addresses are shown without stray NUL bytes");
+}
+
 }  // namespace
 
 int main() {
@@ -854,6 +928,7 @@ int main() {
     testCameraEndToEnd();
     testVideoEndToEnd();
     testHostCannotSeeVideo();
+    testPlatformConversions();
     std::printf("\n%s: %d failed check(s)\n", failedCheckCount == 0 ? "ALL PASSED" : "FAILURES", failedCheckCount);
     return failedCheckCount == 0 ? 0 : 1;
 }
